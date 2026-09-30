@@ -57,6 +57,7 @@ GRASP_GAP_MAX_MM = 3.0    # 建立抓持时手部网格到物体表面的最大�
 CHATTER_VEL = 0.05        # 抖动计数的速度门槛 (rad/s), 见 CHATTER_MAX 说明
 GRASP_CONTACT_MIN = 3     # 建立抓持时手-物物理接触点个数下限
 FLOAT_MM = 3.0            # 物体悬空判定: 未被抓且离台面超过这么多
+HOME_TOL_RAD = 0.05       # 复位后 6 个关节相对 home 关键帧的最大偏差 (rad)
 
 
 def hand_vertex_cloud(model):
@@ -288,8 +289,13 @@ def check_reset(model) -> list[str]:
             problems.append(f'{n} 复位后偏离初始位 {np.linalg.norm(p-p0)*1000:.0f}mm')
     if man.held is not None:
         problems.append('复位后仍挂着抓持状态')
-    if abs(float(data.qpos[0])) > 0.02 or abs(float(data.qpos[1]) - 1.57) > 0.05:
-        problems.append('复位后机械臂没回 home')
+    # home 关键帧现在是六关节全 0 (与真机 piper_ctrl_by_sdk.move_to_home 一致),
+    # 所以直接和关键帧比, 不再写死某个位姿.
+    home_q = model.key('home').qpos[:6]
+    drift = np.abs(np.asarray(data.qpos[:6]) - home_q)
+    if float(drift.max()) > HOME_TOL_RAD:
+        problems.append('复位后机械臂偏离 home %.3f rad (joint%d)'
+                        % (float(drift.max()), int(drift.argmax()) + 1))
     return problems
 
 
@@ -301,8 +307,9 @@ def main() -> int:
     print(f'手部网格采样点: {sum(len(i) for _, i in cloud)}')
 
     bad = []
-    print('\n%-20s %-7s %-9s %5s %8s %9s %9s %6s %7s %6s' % (
-        '任务', '状态', '落点cm', '穿模', 'ctrl跳变', 'qvel跳变', '臂穿台mm', '抓持接触', '掌腔mm', '悬空'))
+    print('\n%-20s %-7s %-9s %6s %8s %9s %9s %6s %7s %6s %8s  %s' % (
+        '任务', '状态', '落点cm', '穿模', 'ctrl跳变', 'qvel跳变', '臂穿台mm',
+        '抓持接触', '掌腔mm', '悬空', '静止qvel', '备注'))
     for target in M.OBJECTS:
         for place in M.PLACES:
             r = run_case(model, cloud, target, place)
