@@ -1,0 +1,4 @@
+# robonix/skill/manipulation/sim_reset — 复位仿真到 keyframe home
+---
+bool ok                        # 是否成功复位
+string message                 # 结果描述

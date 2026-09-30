@@ -1,0 +1,13 @@
+# robonix/skill/manipulation/pick_object — 抓取 (异步)
+[contract]
+id      = "robonix/skill/manipulation/pick_object"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/PickObject.srv"
+description = "抓起工作台上的指定物体 (异步: 立即返回 run_id, 由 executor 自动轮询 /status 直到终态)."
+
+[mode]
+type = "rpc"
+
+[semantics]
+user_invocable = true

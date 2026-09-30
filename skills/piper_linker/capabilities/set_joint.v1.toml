@@ -1,0 +1,12 @@
+# robonix/skill/manipulation/set_joint — 设置单个关节目标 (弧度).
+[contract]
+id      = "robonix/skill/manipulation/set_joint"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/SetJoint.srv"
+
+[mode]
+type = "rpc"
+
+[semantics]
+user_invocable = true

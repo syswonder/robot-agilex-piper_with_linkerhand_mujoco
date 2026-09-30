@@ -1,0 +1,89 @@
+# Soma body description — Piper 机械臂 + LinkerHand O6 灵巧手 (右) MuJoCo 仿真
+#
+# 参考:
+#   my_arm_deploy/soma.yaml — 纯机械臂 soma 写法
+#   robot-agilex-ranger_mini_v3/soma.yaml — arm 挂载子设备方式
+#
+# Soma v2 原则: 只解析 urdf.path 和 robot.id,
+# 其余字段原文通过 get_yaml() gRPC 返回给 Pilot。
+
+urdf:
+  path: ./urdf/piper_linker_o6_right.urdf
+  root_link: base_link
+  model_name: piper_linkerhand_o6_right
+
+robot:
+  id: piper_linker_sim_01
+  display_name: "AgileX Piper 6-DOF arm + LinkerHand O6 dexterous hand (right, MuJoCo sim)"
+  family: manipulator
+  root_part: arm
+  dimensions:
+    # Piper 臂展 0.626 m + 手掌/手指延伸 (~0.20 m)
+    length_m: 0.83
+    width_m: 0.20
+    height_m: 0.45                        # 含手部抬升后的最大高度 (桌面安装)
+  mass_kg: 4.5                            # Piper 4.2 kg + 连接件/手 ~0.3 kg
+
+  # ── robot 级别 exports ─────────────────────────────────────────────────────
+  # provider_id 必须和 robonix_manifest.yaml 中 skill[].name 完全一致!
+  exports:
+    - provider_id: piper_linker
+      capabilities:
+        - { path: robonix/skill/manipulation/list_skills, description: "列出本机器人当前可调用的全部技能(中文名+调用方式). 用户问\"你有哪些技能/你能做什么\"时调用." }
+        - { path: robonix/skill/manipulation/scene_query, description: "看工作台上有什么: 每个物体的名称/颜色/形状/世界坐标, 以及可放置区(左侧/中间/右侧). 抓取前先调用以确认目标名." }
+        - { path: robonix/skill/manipulation/pick_object, description: "抓起工作台上的指定物体. 参数 target 传物体名(中文或英文, 如 红色方块 / 蓝色圆柱 / 绿色长方体). 异步任务, 立即返回 run_id, 完成后自动回报." }
+        - { path: robonix/skill/manipulation/place_object, description: "把手上的物体放到指定放置区. 参数 location: 左侧(left)/中间(center)/右侧(right). 只能放在已抓取物体之后调用. 异步任务." }
+        - { path: robonix/skill/manipulation/hand_gesture, description: "设置灵巧手手势: open(张开)/fist(握拳)/point(食指)/peace(比耶)/ok/thumb(点赞)." }
+        - { path: robonix/skill/manipulation/arm_pose, description: "机械臂姿态预设: home(初始)/forward(前伸)/side(侧伸)/low(低位)." }
+        - { path: robonix/skill/manipulation/set_joint, description: "设置单个关节目标角度(弧度). 支持 joint1..joint6 与 6 个手部驱动关节." }
+        - { path: robonix/skill/manipulation/sim_state, description: "查询仿真状态: 时间/关节角/接触/末端位置/当前任务." }
+        - { path: robonix/skill/manipulation/sim_reset, description: "复位仿真到初始状态: 机械臂回 home, 物体回到工作台初始位置." }
+
+  components:
+    - id: arm
+      type: manipulator
+      urdf_link: base_link
+      # provider_id 与 robonix_manifest.yaml 的 primitive[].name 一致
+      exports:
+        - provider_id: piper_linker_arm
+          capabilities:
+            - { path: robonix/primitive/arm/joint_states, description: "17 关节反馈 (6 臂 + 11 手, 含联动), 仿真时间戳." }
+            - { path: robonix/primitive/arm/joint_command, description: "按名下发关节目标 (rad); 12 个驱动关节, 联动关节自动跟随." }
+            - { path: robonix/primitive/arm/end_pose, description: "灵巧手基座位姿反馈 (base_link frame)." }
+            - { path: robonix/primitive/arm/pos_command, description: "笛卡尔目标 (无板载 IK, 需上层分解)." }
+      components:
+        # LinkerHand O6 右手: 11 关节 = 6 独立驱动 + 5 联动,
+        # 经 Ø39mm 连接件同轴装于 link6 法兰前方 17.5mm
+        - id: hand
+          type: dexterous_hand
+          urdf_link: rh_hand_base_link
+          exports: []
+
+description:
+  summary: >-
+    AgileX Piper 6-DOF desktop arm with LinkerHand O6 right dexterous hand
+    (11 joints: 6 driven + 5 coupled), mounted via a 17.5mm coaxial adapter.
+    MuJoCo simulation of a workbench cell: three task objects (red cube,
+    green box, blue cylinder) and three marked place zones (left/center/right)
+    sit on the bench, and two cameras observe the workspace. Driven through
+    the sim process HTTP API; no mobile base.
+  can_do:
+    - "Report what is on the workbench, with each object's colour, shape and position"
+    - "Pick up a named object from the workbench and lift it clear"
+    - "Place the held object in a named zone (left / centre / right)"
+    - "Set hand gestures (open/fist/point/peace/ok/thumbs-up)"
+    - "Move arm to named poses (home/forward/side/low)"
+    - "Command individual joint targets in radians"
+    - "Query live sim state and reset the simulation"
+  cannot_do:
+    - "Mobile navigation — no mobile base"
+    - "Objects other than the three task objects on the workbench"
+    - "Arbitrary place coordinates — only the three marked zones"
+  notes:
+    - "Pick/place run inside the sim process (IK + grasp state machine in piper_linker_sim/manipulation.py); the skill only translates MCP <-> HTTP"
+    - "Grasp is real finger friction: the fingers close on the object and the joint torque limit (0.1Nm ≈ 2.5N per finger) produces the normal force. No attachment or constraint is used, so an ungraspable pose fails the task just like on the real robot"
+    - "Skill piper_linker drives the sim via HTTP (POST /control, GET /state, POST /sim, POST /manipulation/*), not ROS primitives"
+    - "Cameras: table_cam (workbench overview) and front_cam; snapshot at GET /camera/<name>/frame.jpg with intrinsics at /camera/<name>/info"
+    - "Sim source: piper_linker_sim/ (scene.xml), provenance in piper_linker_sim/PROVENANCE.md"
+    - "Hand ctrl mapping: [thumb_cmc_yaw, thumb_cmc_pitch, index_mcp, middle_mcp, ring_mcp, pinky_mcp], 0=open, max=full bend"
+    - "URDF generated by urdf/make_urdf.py from my_arm_deploy/urdf/piper.urdf + linkerhand-urdf/O6/right"

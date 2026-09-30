@@ -1,0 +1,6 @@
+# robonix/skill/manipulation/place_object — 把手上的物体放到指定位置 (异步)
+string location                # 放置区: 左侧(left)/中间(center)/右侧(right)
+---
+bool accepted                  # 是否受理 (不代表已完成)
+string run_id                  # 任务号, executor 会自动轮询 /status
+string message                 # 受理说明或拒绝原因

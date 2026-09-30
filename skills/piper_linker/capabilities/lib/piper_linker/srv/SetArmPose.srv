@@ -1,0 +1,5 @@
+# robonix/skill/manipulation/arm_pose — 机械臂姿态预设
+string pose                    # 姿态名: home/forward/side/low
+---
+bool ok                        # 是否成功下发
+string message                 # 结果描述

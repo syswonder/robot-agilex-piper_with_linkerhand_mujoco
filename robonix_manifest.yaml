@@ -1,0 +1,76 @@
+# Robonix deploy manifest — Piper + LinkerHand O6 MuJoCo 仿真本体
+#
+# 参考:
+#   my_arm_deploy/robonix_manifest.yaml — 无 primitive 的 skill 驱动部署
+#   Robonix《接入 MuJoCo 仿真本体》指南 — 机器人包与环境包分离原则
+#
+# 启动顺序:
+#   start.sh
+#     → 1. 确保 piper_linker_sim 仿真服务在跑 (健康检查 GET /state)
+#     → 2. rbnx boot
+#          → system stage (atlas, executor, pilot, liaison, soma)
+#          → primitive stage (无 — skill 直接驱动仿真 HTTP API)
+#          → service stage (无)
+#          → skill stage (piper_linker — Soma 启动后 CMD_INIT, 停在 INACTIVE)
+#
+# Skill 在第一次 MCP 调用时由 Executor 自动 CMD_ACTIVATE (lazy activate).
+
+manifestVersion: 1
+name: piper-linker-mujoco-deploy
+
+catalog:
+  # 格式: robonix.robot.<厂商>.<型号>_<用途>
+  name: robonix.robot.agilex.piper_linkerhand_mujoco
+  version: 0.1.0
+  description: >-
+    AgileX Piper 6-DOF arm + LinkerHand O6 dexterous hand (right),
+    MuJoCo simulation body package for Robonix. The skill drives the
+    sim process via its HTTP API (control/state/sim endpoints).
+  license: MulanPSL-2.0
+  tags: [robot, deploy, simulation, mujoco, agilex, piper, linkerhand, dexterous-hand, manipulation]
+  maintainers:
+    - jokeryun <jokeryun@users.noreply.github.com>
+
+env:
+  ROS_DOMAIN_ID: "23"                    # 隔离本机其他 robonix 实例
+  RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+  ROBONIX_SIM_CONTAINER: robonix_ros_wyh # primitive 进程的目标容器
+
+system:
+  atlas:
+    listen: 127.0.0.1:50051               # 服务发现 (本机)
+  executor:
+    listen: 127.0.0.1:50061               # 执行引擎 (本机)
+  pilot:
+    listen: 127.0.0.1:50071               # VLM 大脑 (本机)
+    vlm:
+      upstream: ${VLM_BASE_URL}
+      api_key: ${VLM_API_KEY}
+      model: ${VLM_MODEL}
+      api_format: openai
+  liaison:
+    listen: 127.0.0.1:50081               # 交互网关 (本机)
+  soma:
+    listen: 127.0.0.1:50091               # 身体模型服务 (本机)
+    robot_yaml: ${ROBONIX_DEPLOY_DIR}/soma.yaml
+
+# ROS 2 原语: 在 robonix_ros_wyh 容器内运行, 通过 bridge 的 ROS topic 驱动仿真.
+# (skill piper_linker 保留为 HTTP 直驱备份, 二者不冲突)
+primitive:
+  - name: piper_linker_arm
+    path: ./primitives/arm
+    config:
+      joint_states_topic: /arm/joint_states_single
+      joint_command_topic: /arm/joint_command
+      end_pose_topic: /arm/end_pose
+      pos_command_topic: /arm/pos_command
+      sentinel_timeout_s: 90
+
+service: []
+
+skill:
+  - name: piper_linker                    # 必须和 soma.yaml exports[].provider_id 一致
+    path: ./skills/piper_linker
+    config:
+      # 仿真服务地址 (start.sh 会确保它在跑; 8010 避开本机 8000 占用)
+      sim_url: http://127.0.0.1:8010

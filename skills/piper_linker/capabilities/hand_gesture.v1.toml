@@ -1,0 +1,12 @@
+# robonix/skill/manipulation/hand_gesture — 设置灵巧手手势.
+[contract]
+id      = "robonix/skill/manipulation/hand_gesture"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/SetHandGesture.srv"
+
+[mode]
+type = "rpc"
+
+[semantics]
+user_invocable = true

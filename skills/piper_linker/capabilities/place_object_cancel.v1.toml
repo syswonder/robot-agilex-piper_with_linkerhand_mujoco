@@ -1,0 +1,10 @@
+# place_object 的取消端点
+[contract]
+id      = "robonix/skill/manipulation/place_object/cancel"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/CancelTask.srv"
+description = "取消进行中的放置任务"
+
+[mode]
+type = "rpc"

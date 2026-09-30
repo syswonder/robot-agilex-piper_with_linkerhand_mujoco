@@ -1,0 +1,7 @@
+# robonix/skill/manipulation/scene_query — 桌面场景查询 (有什么物体/在哪里)
+# 无请求字段: codegen 会把请求字段全部标成 required, 留一个用不上的
+# 查询词只会让 {} 调用直接 validation error。
+---
+string summary                 # 中文摘要: 物体名/位置/是否被抓取 + 可放置区
+string objects_json            # 结构化物体清单 (含世界坐标与尺寸)
+string camera_url              # 实时相机快照地址 (JPEG), 供人眼复核

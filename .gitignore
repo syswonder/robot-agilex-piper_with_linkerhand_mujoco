@@ -1,0 +1,54 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# 本仓库提交「可运行的最小集合」，不是完整的开发工作目录。
+# 下面被排除的文件仍然保留在本地磁盘上，只是不进 Git。
+# 排除依据见 piper_linker_sim/PROVENANCE.md 与根目录 UPSTREAM.md。
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# ── 虚拟环境 ──────────────────────────────────────────────────────────────────
+.venv/
+
+# ── 密钥：绝不提交（模板见 piper_linker_deploy/.env.example） ──────────────────
+.env
+.env.local
+
+# ── Robonix 构建 / 运行产物 ───────────────────────────────────────────────────
+rbnx-boot/
+rbnx-build/
+sim.log
+.sim.pid
+logs/
+
+# ── MuJoCo / 渲染运行产物 ─────────────────────────────────────────────────────
+.render/
+MJDATA.TXT
+MUJOCO_LOG.TXT
+*.log
+
+# ── 上游源码 clone：运行时并不需要 ───────────────────────────────────────────
+# 模型实际引用的网格已复制进 piper_linker_sim/（逐字节一致，见 UPSTREAM.md）：
+#   agx_arm_sim      (AgileX,  MIT)          → piper_linker_sim/piper/
+#   linkerhand-urdf  (灵心巧手, Apache-2.0)   → piper_linker_sim/linkerhand_o6_right/meshes/
+# 需要重新生成 URDF 时再按 UPSTREAM.md 记录的 commit 取回。
+agx_arm_sim/
+linkerhand-urdf/
+
+# ── 冗余网格副本：未被任何 MJCF 引用（PROVENANCE.md 第一节已标注可删） ────────
+piper_linker_sim/assets/
+piper_linker_sim/piper/assets/
+
+# ── 过期副本 / 未引用素材 ─────────────────────────────────────────────────────
+piper_linker_sim.bak/
+media/
+demo.mp4
+*.mp4
+
+# ── 第三方参考副本：上游许可证与归属未落实，不随本仓库分发 ───────────────────
+reference/

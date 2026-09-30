@@ -1,0 +1,31 @@
+# 确定性集成测试: "把红色方块放到右边" → pick_object → place_object
+# 两个都是异步能力: 调用立即返回 run_id, Executor 自动轮询 <id>/status 到终态,
+# sequence 保证 place 在 pick 之后才发起。
+name: piper_pick_and_place
+task: "把红色方块放到右边"
+steps:
+  - content: 先抓起红色方块, 再放到右侧放置区。
+    rtdl_description: 抓取并放置
+    status: in_progress
+    rtdl:
+      op: sequence
+      id: pick_place_step
+      children:
+        - op: do
+          id: pick_object
+          cap: piper_linker.manipulation_pick_object
+          args: {target: "红色方块"}
+          description: 抓起红色方块
+          expect:
+            contract: robonix/skill/manipulation/pick_object
+            success: true
+        - op: do
+          id: place_object
+          cap: piper_linker.manipulation_place_object
+          args: {location: "右侧"}
+          description: 放到右侧放置区
+          expect:
+            contract: robonix/skill/manipulation/place_object
+            success: true
+  - content: 红色方块已放到右侧。
+    status: done

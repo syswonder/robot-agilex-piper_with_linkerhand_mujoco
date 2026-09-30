@@ -1,0 +1,22 @@
+# 确定性集成测试: "你有哪些技能" → piper_linker.list_skills
+# 用 robonix/testing/fake_vlm 驱动, 叶子仍走真实的 skill → 仿真 HTTP 链路。
+name: piper_list_skills
+task: "你有哪些技能"
+steps:
+  - content: 让我列一下当前可用的技能。
+    rtdl_description: 列出技能
+    status: in_progress
+    rtdl:
+      op: sequence
+      id: list_skills_step
+      children:
+        - op: do
+          id: list_skills
+          cap: piper_linker.manipulation_list_skills
+          args: {}
+          description: 列出本体可用技能
+          expect:
+            contract: robonix/skill/manipulation/list_skills
+            success: true
+  - content: 技能清单已给出。
+    status: done

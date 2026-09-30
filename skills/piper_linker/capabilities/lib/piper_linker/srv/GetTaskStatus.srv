@@ -1,0 +1,6 @@
+# 抓取/放置任务状态 (executor 每 2s 轮询一次)
+string run_id                  # 任务号; 留空 = 最近一次任务
+---
+bool known                     # 任务号是否存在
+string state                   # PENDING/RUNNING/SUCCEEDED/FAILED/CANCELED
+string detail                  # 人读结果说明

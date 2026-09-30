@@ -1,0 +1,4 @@
+# robonix/skill/manipulation/list_skills — 列出本体当前可调用的全部技能
+---
+string skills_text             # 中文技能清单 (人读/VLM 直接转述)
+string skills_json             # 结构化技能清单 (contract id + 参数说明)

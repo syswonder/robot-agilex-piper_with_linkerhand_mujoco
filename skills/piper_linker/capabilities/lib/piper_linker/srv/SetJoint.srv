@@ -1,0 +1,9 @@
+# robonix/skill/manipulation/set_joint — 设置单个关节目标
+string joint                   # 关节名: joint1..joint6 (臂) 或
+                                # rh_thumb_cmc_yaw / rh_thumb_cmc_pitch /
+                                # rh_index_mcp_pitch / rh_middle_mcp_pitch /
+                                # rh_ring_mcp_pitch / rh_pinky_mcp_pitch (手)
+float64 value                  # 目标角度 (弧度), 会做关节限位裁剪
+---
+bool ok                        # 是否成功下发
+string message                 # 结果描述

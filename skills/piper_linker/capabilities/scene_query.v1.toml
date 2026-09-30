@@ -1,0 +1,13 @@
+# robonix/skill/manipulation/scene_query — 桌面场景查询
+[contract]
+id      = "robonix/skill/manipulation/scene_query"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/SceneQuery.srv"
+description = "查询工作台上有什么物体、各自的位置与颜色, 以及可放置区名称. 抓取前先用它确认目标名称."
+
+[mode]
+type = "rpc"
+
+[semantics]
+user_invocable = true

@@ -1,0 +1,175 @@
+# Piper + 右 Linker Hand O6 (Modbus) MuJoCo 仿真
+
+模型组成：Piper 标准版（6 自由度臂）+ 灵巧手连接件（Ø39mm 同轴固定板，厚 17.5mm，由 `灵巧手连接件.STEP` 转换）+ 右 Linker Hand O6（11 关节 / 6 独立驱动 / 5 联动）。手基座安装在 link6 法兰前方 17.5mm 处（同轴）。数据溯源与修改记录见 [PROVENANCE.md](PROVENANCE.md)。
+
+场景是一个**工作台式抓放单元**（`scene.xml` 自建，非官方数据）：臂**坐在**一张台面上（台面与臂底座同一
+平面 z=0）。台面上分两排：x=0.555 一排是 3 个可抓取任务物体（**5cm 截面 / 9cm 高**，带
+freejoint）—— 红色方块 / 绿色长方体（5×5×9cm）、蓝色圆柱（Ø5×9cm），**间距 18cm**；
+x=0.40 一排是 3 处纯视觉放置区标记（左/中/右，间距 20cm）。
+
+> ⚠ 尺寸、间距、位置都是照着这只手定的，不是随手取的：
+> - **18cm 间距**：平抓姿态下张开的拇指会向掌侧扫出 12cm（拇指尖离物体中心
+>   12.1cm + 邻居半宽 2.5cm），15cm 时实测已经擦到旁边那个。两排分开也是同一个原因。
+> - **整排 y 从 -0.255 起**：再往 -y 挪，抓取位姿的 IK 残差变大，合指时物体会被
+>   推歪 30°，放下去必倒。
+> - **5cm 截面**：3cm 的方柱太容易倒 —— 夹持力只要超过 0.15N（= 重力 × 半宽 ÷
+>   夹持高度）就会把它推倒，实测抓起来时已经歪 18°，放到台面上必然倒。
+> - **9cm 高**：够高才握得住，也保证掌面放平时拇指不会先顶到台面。
+
+另有 `table_cam`（工作区俯视）和 `front_cam`（正面）两台相机。
+
+物体尺寸/间距为什么是这么定的：见
+[`../skills/piper_linker/CAPABILITY.md`](../skills/piper_linker/CAPABILITY.md)
+的"抓取是怎么实现的"。
+
+## 看仿真的三种方式
+
+```bash
+cd piper_linker_sim        # 从仓库根执行
+
+# 1) 原生 MuJoCo 窗口 + HTTP API —— Robonix 驱动和窗口里看到的是同一个实例
+DISPLAY=:1 NATIVE_VIEWER=1 PORT=8010 BRIDGE_WS_URL=ws://127.0.0.1:8775 \
+  ../.venv/bin/python server.py
+
+# 2) 纯 HTTP 服务 (无头), 浏览器看 MJPEG
+MUJOCO_GL=egl PORT=8010 ../.venv/bin/python server.py
+
+# 3) 只看模型, 不带 Robonix 接口 (旧的 main.py)
+python main.py
+```
+
+`NATIVE_VIEWER=1` 时物理在主线程的窗口循环里步进（GLFW 要求），uvicorn 在后台线程
+提供 HTTP API；`MUJOCO_GL` 会自动切成 `glfw`。窗口里拖拽鼠标即可改视角，
+跟 `main.py` 的窗口操作一致。
+
+> 注意 1 和 2 是**两种互斥的启动方式**：同时起两个进程会有两份独立仿真，
+> Robonix 只会驱动它连的那个（由 `BRIDGE_WS_URL`/端口决定）。
+
+## 通过局域网浏览器访问（Web 版 viewer）
+
+```bash
+cd piper_linker_sim        # 从仓库根执行
+MUJOCO_GL=egl PORT=8010 uv run server.py
+```
+
+服务监听 `0.0.0.0:8010`（8000 被本机其它服务占用），启动时打印可复制的访问地址。
+页面功能：
+
+- **实时画面**：MJPEG 流（约 24-30fps），鼠标拖拽环绕、右键/Shift 拖拽平移、滚轮缩放
+- **仿真控制**：暂停/继续（Space）、单步 100ms、复位（R）、0.05×-4× 变速
+- **12 个执行器滑杆**：臂 6 关节 + 手 6 关节，实时显示实际关节角度；`1-6` 选关节、`←→` 微调
+- **手势预设**：张开 / 握拳 / 食指 / 比耶 / OK / 点赞
+- **臂姿态预设**：初始 / 前伸 / 侧伸 / 低位
+- **相机预设**：默认 / 正面 / 侧面 / 顶部 / 手部特写 / 跟随手部（F）
+- **可视化开关**：接触点、接触力、关节轴、惯量、半透明、碰撞几何
+- **状态面板**：仿真时间、接触数、接触合力、末端位置、流帧率、接触力曲线
+
+其他设备浏览器打开启动时打印的地址，例如 `http://192.168.1.100:8010`。
+
+## HTTP API
+
+| 端点 | 说明 |
+|---|---|
+| `GET /state` | 状态快照：qpos/qvel/ctrl/ncon/force/eef + `objects`（桌面物体清单）+ `task` |
+| `POST /control` | 写 12 个执行器目标（臂 6 + 手 6） |
+| `POST /sim` | `pause` / `play` / `step` / `reset` / `speed` |
+| `GET /objects` | 桌面物体清单（名称/颜色/形状/世界坐标/是否在手上）+ 放置区 |
+| `GET /cameras`、`GET /camera/{name}/info` | 相机列表；内参 K + 外参（位置/旋转） |
+| `GET /camera/{name}/frame.jpg` | 单帧 RGB 快照（JPEG），`?width=&height=&quality=` |
+| `POST /manipulation/pick` | `{target}` → `{accepted, run_id, message}`（异步） |
+| `POST /manipulation/place` | `{location}` → `{accepted, run_id, message}`（异步） |
+| `POST /manipulation/pick_and_place` | `{target, location}`（异步） |
+| `GET /manipulation/status` | `?run_id=` → `{known, state, detail}` |
+| `POST /manipulation/cancel` | 取消当前任务 |
+| `GET /stream.mjpg` | MJPEG 实时流 |
+
+```bash
+curl http://127.0.0.1:8010/objects
+curl -X POST http://127.0.0.1:8010/manipulation/pick \
+  -H 'Content-Type: application/json' -d '{"target":"红色方块"}'
+curl "http://127.0.0.1:8010/manipulation/status?run_id=<id>"
+curl -o /tmp/table.jpg http://127.0.0.1:8010/camera/table_cam/frame.jpg
+```
+
+设置全部 12 个执行器目标值：
+
+```bash
+curl -X POST http://127.0.0.1:8010/control \
+  -H 'Content-Type: application/json' \
+  -d '{"ctrl":[0,1.57,-1.3485,0,0,0,0,0,0,0,0,0]}'
+```
+
+其中前 6 个是 Piper 执行器，后 6 个是 Linker Hand 的独立手指执行器（拇指旋转、拇指弯曲、食指/中指/无名指/小指弯曲，0=张开，1.6=最大弯曲；DIP/IP 关节按 0.89/1.86 比例联动）。
+
+## 抓取/放置
+
+`manipulation.py` 在仿真进程内实现整套抓放：臂 6 关节逆解（阻尼最小二乘 + 线搜索 +
+随机重启，解出来按 1.2 rad/s 限速插值下发）、抓取姿态求解、任务状态机、失败判定。
+抓取序列与真机 `catch_with_linker_hand_flat.py` 的 direct_down 一致（原地定腕 →
+张手 → 抓取点上方 → 垂直下降 → 掌心闭环对准 → 握拳 → 触觉判定 → 原姿态抬起），
+**抓持是手指真实接触力压出来的摩擦夹持**，没有吸附/约束兜底；抓不住就是失败。
+细节（为什么不用雅可比伺服、抓取姿态怎么定的、失败判据）见
+[`../skills/piper_linker/CAPABILITY.md`](../skills/piper_linker/CAPABILITY.md)。
+
+回归检查（改场景布局或抓取常数后应重跑）：
+
+```bash
+../.venv/bin/python tools/reliability_audit.py    # 可靠性审计 (见下)
+../.venv/bin/python tools/pick_place_matrix.py    # 3 物体 × 3 放置区
+../.venv/bin/python tools/test_manip.py "pick:红色方块" "place:右侧"
+../.venv/bin/python tools/ik_reachability.py       # 新布局的可达性 (改场景后先跑它)
+../.venv/bin/python tools/fit_grasp.py             # 重扫抓取几何常数 A/B
+../.venv/bin/python tools/snap_grasp.py 任务物体名  # 给抓取姿态拍四视图
+```
+
+> 注：`fit_grasp.py` / `fit_object.py` 是**几何**筛选（自由握拳时手指会插进物体
+> 多少），最后一定要用 `reliability_audit.py` 的物理结果复核 —— 几何上"刚好"的
+> 位置，物理上未必夹得住。
+
+## 帧率 / 录制不掉帧
+
+逆解（阻尼最小二乘 + 多初值扫描）是在物理循环里同步跑的：难解的目标（台面外侧、
+抓取位姿附近）会把整张初值表跑穿，**单次最长 4.2 秒** —— 表现就是窗口一顿、MJPEG
+和录制大面积掉帧。
+
+现在给逆解加了额度并做成"分帧续解"：`Kinematics.ROUND_BUDGET_S` 限住一轮
+`update()` 里所有逆解的总时长，`SEED_BUDGET_S` 限住单个初值；预算内没解好，
+这一帧就不推进这个航点，**下一帧从上次断的初值接着扫**（游标 `last_seed_index`），
+所以精度不掉，只是这一步动作晚几十毫秒开始。真扫完整张表还是不可达时会"升档"
+（临时抬高预算重扫一遍），避免因为截断误判不可达。
+
+实测（9 个抓放任务、25214 帧）：
+
+| | 改之前 | 改之后 |
+|---|---|---|
+| 单帧最长 | **4212 ms** | **30.8 ms** |
+| 帧耗时 p99 | — | 12.7 ms |
+| 帧耗时中位 | 0.9 ms | 0.78 ms |
+| >16ms（60fps 掉帧） | 0.8% | **0.01%**（3 帧） |
+| >33ms（30fps 掉帧） | 有 | **0** |
+
+渲染本身不是瓶颈（1280×720 EGL 5.5ms/帧，180fps 上限）。
+
+## 可靠性审计
+
+`tools/reliability_audit.py` 跑完整抓放矩阵，逐帧量化三类问题并给阈值判定：
+
+| 指标 | 怎么量 | 实测 |
+|---|---|---|
+| **穿模** | 手部网格顶点压进物体体内的最深穿透（几何判定，逐网格顶点） | **1.0~1.6mm**（峰值出现在合指瞬间，稳定夹持后约 1mm） |
+| **颤抖** | ① 相邻控制周期的指令跳变 ② "该静止"时的关节速度 ③ 该静止时速度反复换向的次数 | 0.012 / 中位 0.02、偶发 0.13 / 0~1 次 |
+| **浮空取物** | 建立抓持时手部网格到物体表面的实际间隙（负值=压进去）；物体未被抓却离台面 >6cm 的帧数 | -1~+1mm / 0 |
+| 臂穿台 | 机械臂碰撞体压进台面的深度 | 0~0.5mm |
+| 抓持接触 | 建立抓持时手-物接触点个数 | 3~17 |
+| 落点 | 与放置区中心的水平误差 | **1.1~2.1cm**（闭环对位后的残差） |
+| 放置后姿态 | 物体是否还站着（倾角 <15°） | **9/9 都站着**（0.0°） |
+
+阈值：穿模深度 >2mm、指令跳变 >0.02rad、qvel 跳变 >0.5、抖动计数 >4、掌腔偏差
+>3mm、臂穿台 >3mm 判为不合格。退出码非 0 表示有指标超阈。
+
+> 关于穿模阈值：现在指尖夹持力约 2.5N，接触是 MuJoCo 的软弹簧（刚度按
+> m_eff/timeconst² 走），指尖网格本来就有一个 ~1mm 量级的"压进去"——真机对应的是
+> 橡胶指腹被压扁。所以判据是**深度 >2mm**（那就不是指腹变形、而是刚性指节插进
+> 物体了），顶点个数只作参考：同样 1mm，切向擦过带出几千个顶点、正着压只有几百个。
+
+> `0.0.0.0` 只用于服务端监听；客户端必须使用服务器实际 IP。公网部署前请增加认证、HTTPS 和控制权限校验。

@@ -1,0 +1,30 @@
+# piper_linker_arm primitive — Piper + LinkerHand O6 仿真臂/灵巧手能力原语.
+#
+# 参考: reference/primitives/arm (syswonder 参考包), 差异:
+#   - 本体是 17 关节臂+灵巧手 (无夹爪 gripper 通道)
+#   - 进程跑在 robonix_ros_wyh 容器内 (见 scripts/start-primitive.sh)
+manifestVersion: 1
+
+package:
+  name: com.robonix.sim.piper_linker_arm
+  version: 0.1.0
+  vendor: jokeryun
+  description: >-
+    Simulated AgileX Piper 6-DOF arm with LinkerHand O6 right dexterous hand.
+    Exposes joint feedback, named joint commands and end-effector pose over
+    ROS 2 topics bridged from the MuJoCo simulation.
+  tags: [primitive, arm, dexterous-hand, simulation, mujoco, piper, linkerhand]
+  maintainers:
+    - jokeryun <jokeryun@users.noreply.github.com>
+  license: MulanPSL-2.0
+
+build: bash ../../scripts/build-primitive.sh primitives/arm
+start: bash ../../scripts/start-primitive.sh primitives/arm primitives.common.arm piper_linker_arm
+stop: bash ../../scripts/stop-primitive.sh piper_linker_arm
+
+capabilities:
+  - name: robonix/primitive/arm/joint_states
+  - name: robonix/primitive/arm/joint_command
+  - name: robonix/primitive/arm/end_pose
+  - name: robonix/primitive/arm/pos_command
+  - name: robonix/primitive/arm/driver

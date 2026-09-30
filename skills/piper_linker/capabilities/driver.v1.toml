@@ -1,0 +1,10 @@
+# 生命周期控制 — Skill 必须声明此 contract
+# 由 robonix_api 的 Skill 基类自动实现，无需手写 Driver 逻辑
+[contract]
+id      = "robonix/skill/manipulation/driver"
+version = "1"
+kind    = "skill"
+idl     = "lifecycle/srv/Driver.srv"
+
+[mode]
+type = "rpc"

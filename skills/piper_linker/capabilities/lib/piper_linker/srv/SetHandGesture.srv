@@ -1,0 +1,5 @@
+# robonix/skill/manipulation/hand_gesture — 设置灵巧手手势
+string gesture                  # 手势名: open/fist/point/peace/ok/thumb
+---
+bool ok                        # 是否成功下发
+string message                 # 结果描述

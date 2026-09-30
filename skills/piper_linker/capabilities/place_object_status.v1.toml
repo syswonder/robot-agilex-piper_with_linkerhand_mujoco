@@ -1,0 +1,10 @@
+# place_object 的状态轮询端点
+[contract]
+id      = "robonix/skill/manipulation/place_object/status"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/GetTaskStatus.srv"
+description = "放置任务状态: {known, state, detail}"
+
+[mode]
+type = "rpc"

@@ -1,0 +1,156 @@
+<!-- ============================================================
+  组合场景: Piper 臂 (piper/piper.xml) + 灵巧手连接件 + 右 Linker Hand O6
+  本文件负责: 地板/灯光、手部网格资源、手部执行器、手指联动等式
+  臂+连接件+手的实体结构全部在 piper/piper.xml 中
+============================================================ -->
+<mujoco model="piper_linkerhand_o6_right">
+  <compiler meshdir="." angle="radian" autolimits="true"/>
+  <!-- 1kHz 步长; 积分器/摩擦锥与官方 piper 一致 -->
+  <option timestep="0.001" integrator="implicitfast" cone="elliptic" impratio="10"/>
+  <visual>
+    <global offwidth="1280" offheight="720"/>
+    <headlight ambient="0.45 0.45 0.45" diffuse="0.8 0.8 0.8" specular="0.2 0.2 0.2"/>
+  </visual>
+
+  <!-- 引入完整臂+连接件+手 (含臂部执行器×6 和 home 预设) -->
+  <include file="piper/piper.xml"/>
+
+  <!-- 手部网格: 12 个 STL 字节级来自官方 linkerhand-urdf/O6/right/meshes/
+       材质颜色值同官方 URDF (silver=0.5 0.5 0.52, black=0.15 0.15 0.15) -->
+  <asset>
+    <mesh name="hand_base_link" file="linkerhand_o6_right/meshes/hand_base_link.STL"/>
+    <mesh name="thumb_metacarpals_base2" file="linkerhand_o6_right/meshes/thumb_metacarpals_base2.STL"/>
+    <mesh name="thumb_metacarpals" file="linkerhand_o6_right/meshes/thumb_metacarpals.STL"/>
+    <mesh name="thumb_distal" file="linkerhand_o6_right/meshes/thumb_distal.STL"/>
+    <mesh name="index_proximal" file="linkerhand_o6_right/meshes/index_proximal.STL"/>
+    <mesh name="index_distal" file="linkerhand_o6_right/meshes/index_distal.STL"/>
+    <mesh name="middle_proximal" file="linkerhand_o6_right/meshes/middle_proximal.STL"/>
+    <mesh name="middle_distal" file="linkerhand_o6_right/meshes/middle_distal.STL"/>
+    <mesh name="ring_proximal" file="linkerhand_o6_right/meshes/ring_proximal.STL"/>
+    <mesh name="ring_distal" file="linkerhand_o6_right/meshes/ring_distal.STL"/>
+    <mesh name="pinky_proximal" file="linkerhand_o6_right/meshes/pinky_proximal.STL"/>
+    <mesh name="pinky_distal" file="linkerhand_o6_right/meshes/pinky_distal.STL"/>
+    <material name="hand_silver" rgba="0.5 0.5 0.52 1"/>
+    <material name="hand_black" rgba="0.15 0.15 0.15 1"/>
+  </asset>
+
+  <!-- 场景装饰: 地板(2×2m 深蓝灰) + 补光灯, 自建非官方数据 -->
+  <worldbody>
+    <geom name="floor" type="plane" size="2 2 0.01" pos="0 0 -0.45" rgba="0.18 0.20 0.24 1"/>
+    <light name="key" pos="0.5 -1 1.0" dir="-0.3 0.5 -1" diffuse="0.9 0.9 0.9"/>
+
+    <!-- ═══ 工作台 ═══
+         台面 **正好在 z=0**, 与机械臂底座同一平面 —— 臂是坐在台面上的,
+         而不是站在地上、物体摆在一个高出来的台子上。
+         台面板 z∈[-0.04, 0], 向后延伸到 x=-0.12, 四条腿落到 z=-0.45 的地板。
+         台面范围 x∈[-0.12,0.78] y∈[-0.36,0.36] -->
+    <body name="work_table" pos="0.33 0 -0.02">
+      <geom name="table_top" type="box" size="0.45 0.36 0.02" rgba="0.52 0.48 0.42 1"
+            friction="1.0 0.01 0.001"/>
+    </body>
+    <body name="table_leg_1" pos="-0.09 -0.33 -0.245">
+      <geom name="table_leg_1_geom" type="box" size="0.02 0.02 0.205" rgba="0.38 0.35 0.31 1"/>
+    </body>
+    <body name="table_leg_2" pos="-0.09 0.33 -0.245">
+      <geom name="table_leg_2_geom" type="box" size="0.02 0.02 0.205" rgba="0.38 0.35 0.31 1"/>
+    </body>
+    <body name="table_leg_3" pos="0.75 -0.33 -0.245">
+      <geom name="table_leg_3_geom" type="box" size="0.02 0.02 0.205" rgba="0.38 0.35 0.31 1"/>
+    </body>
+    <body name="table_leg_4" pos="0.75 0.33 -0.245">
+      <geom name="table_leg_4_geom" type="box" size="0.02 0.02 0.205" rgba="0.38 0.35 0.31 1"/>
+    </body>
+    <!-- 相机注视点 (无 geom, 仅作 target) -->
+    <body name="table_center" pos="0.52 0 0.040"/>
+
+    <!-- ═══ 任务物体 (freejoint, 可被抓取) ═══
+         mass 0.05-0.06kg: 远小于手指 0.1Nm (≈2.5N 指尖力) 的夹持能力
+         condim=4: 含滚动摩擦, 抓持时更稳
+         三个物体统一 5cm 截面 / 9cm 高 (见 manipulation.py 抓取几何):
+         · 高度 9cm: 掌面放平时拇指 (掌面下 6.5cm) 不探到台面;
+           ⚠ 不能矮过 6.5cm, 否则合指前拇指先顶到台面
+         · 截面 5cm: 3cm 的方柱太容易倒 —— 夹持力只要 >0.15N (重力×半宽/夹持高度)
+           就会把它推倒, 实测抓起来时已经歪 18°, 放到台面上必然倒 (3x3x9 倒,
+           4x4x9 倒, 5x5x9 只歪 6° 且放下去站得住)。细了手指也夹不到。
+         · 圆柱是三者里最难的 (线接触 + 会滚): 三个放置区里偶发一个会滚倒,
+           这是真机也会有的行为, 不是仿真缺陷
+         ⚠ 间距 18cm: 平抓姿态下**张开的拇指会向掌侧扫出 12cm**
+         (拇指尖在抓取位姿下离物体中心 12.1cm, 再加邻居半宽 2.5cm = 14.6cm),
+         15cm 时实测已经擦到旁边那个 —— 抓红方块的手把绿盒子蹭得动了 3mm。
+         整排再往 -y 挪会更难解: y=-0.28 处抓取位姿的 IK 残差已经大到让
+         物体在合指时歪 30°, 放下去必倒; -0.255 是实测还稳的边界。 -->
+    <body name="task_red_cube" pos="0.555 -0.255 0.045">
+      <freejoint name="task_red_cube_free"/>
+      <geom name="task_red_cube_geom" type="box" size="0.025 0.025 0.045"
+            rgba="0.85 0.16 0.13 1" mass="0.06" friction="1.2 0.02 0.001" condim="4"/>
+    </body>
+    <body name="task_green_box" pos="0.555 -0.075 0.045">
+      <freejoint name="task_green_box_free"/>
+      <geom name="task_green_box_geom" type="box" size="0.025 0.025 0.045"
+            rgba="0.22 0.68 0.28 1" mass="0.05" friction="1.2 0.02 0.001" condim="4"/>
+    </body>
+    <body name="task_blue_cylinder" pos="0.555 0.105 0.045">
+      <freejoint name="task_blue_cylinder_free"/>
+      <geom name="task_blue_cylinder_geom" type="cylinder" size="0.025 0.045"
+            rgba="0.16 0.38 0.85 1" mass="0.055" friction="1.2 0.02 0.001" condim="4"/>
+    </body>
+
+    <!-- ═══ 放置区标记 (纯视觉, contype=0 不参与物理) ═══
+         放在靠机械臂一侧 (x=0.40), 与抓取行 (x=0.555) 分开成两排:
+         沿 y 排一列会和物体挤在一起 —— 13cm 的可用台面塞不下两排 15cm 间距,
+         而拇指张开半径就有 11cm。标记之间 20cm, 从物体到最近的标记 ≥16cm。 -->
+    <body name="place_left" pos="0.40 0.20 0.0012">
+      <geom name="place_left_geom" type="box" size="0.030 0.030 0.0012" contype="0" conaffinity="0"
+            rgba="0.95 0.80 0.20 0.85"/>
+    </body>
+    <body name="place_center" pos="0.40 0.00 0.0012">
+      <geom name="place_center_geom" type="box" size="0.030 0.030 0.0012" contype="0" conaffinity="0"
+            rgba="0.90 0.90 0.90 0.85"/>
+    </body>
+    <body name="place_right" pos="0.40 -0.20 0.0012">
+      <geom name="place_right_geom" type="box" size="0.030 0.030 0.0012" contype="0" conaffinity="0"
+            rgba="0.30 0.75 0.95 0.85"/>
+    </body>
+
+    <!-- ═══ 相机 (真机等价: 固定工作台相机 + 正面相机) ═══
+         sensor_msgs/CameraInfo 的内参由 fovy + 分辨率换算, 见 server.py -->
+    <camera name="table_cam" mode="targetbody" target="table_center"
+            pos="0.18 -0.62 0.44" fovy="58"/>
+    <camera name="front_cam" mode="targetbody" target="table_center"
+            pos="0.98 -0.26 0.42" fovy="55"/>
+  </worldbody>
+
+  <!-- 排除 link6↔手基座 的碰撞 (两者经连接件刚性相连, parent-child 本已免碰, 双保险) -->
+  <contact>
+    <exclude body1="link6" body2="rh_hand_base_link"/>
+  </contact>
+
+  <!-- 手指联动等式 (来自官方 URDF <mimic>, MuJoCo 无 mimic 用等式实现):
+       拇指末端 = 1.86 × 拇指弯曲
+       各指远节 = 0.89 × 各指近节
+       子关节限位 = 联动比 × 驱动关节限位 (在 piper.xml 中已设置) -->
+  <equality>
+    <joint joint1="rh_thumb_ip" joint2="rh_thumb_cmc_pitch" polycoef="0 1.86 0 0 0" solref="0.02 1"/>
+    <joint joint1="rh_index_dip" joint2="rh_index_mcp_pitch" polycoef="0 0.89 0 0 0" solref="0.02 1"/>
+    <joint joint1="rh_middle_dip" joint2="rh_middle_mcp_pitch" polycoef="0 0.89 0 0 0" solref="0.02 1"/>
+    <joint joint1="rh_ring_dip" joint2="rh_ring_mcp_pitch" polycoef="0 0.89 0 0 0" solref="0.02 1"/>
+    <joint joint1="rh_pinky_dip" joint2="rh_pinky_mcp_pitch" polycoef="0 0.89 0 0 0" solref="0.02 1"/>
+  </equality>
+
+  <!-- 手部 6 个独立位置执行器 (拇指旋转/拇指弯曲/食指/中指/无名指/小指)
+       ⚠ kp/kv/力限均为**仿真自定值**, 非官方硬件参数。
+       kp=20: 抓取是靠"手指合拢被物体挡住、停在半路产生接触力"实现的
+       (与真机 hand.close_fist() 同一套逻辑)。
+       forcerange 是**关节力矩 (Nm)**, 不是指尖力: 0.1Nm ÷ 4cm 力臂 ≈ 2.5N
+       指尖力, 正好是"捏住 60g 物体不掉"的量级。给 2~10Nm (原来写 ±2/±10)
+       相当于指尖 50~200N, 手指会把物体直接压进掌心里 —— 实测穿模 10mm。
+       目标值范围: 拇指旋转 0~1.36, 拇指弯曲 0~0.58, 四指 0~1.6 (rad, 0=张开) -->
+  <actuator>
+    <position name="rh_thumb_cmc_yaw" joint="rh_thumb_cmc_yaw" kp="20" kv="0.2" forcerange="-0.1 0.1"/>
+    <position name="rh_thumb_cmc_pitch" joint="rh_thumb_cmc_pitch" kp="20" kv="0.2" forcerange="-0.1 0.1"/>
+    <position name="rh_index_mcp_pitch" joint="rh_index_mcp_pitch" kp="20" kv="0.2" forcerange="-0.1 0.1"/>
+    <position name="rh_middle_mcp_pitch" joint="rh_middle_mcp_pitch" kp="20" kv="0.2" forcerange="-0.1 0.1"/>
+    <position name="rh_ring_mcp_pitch" joint="rh_ring_mcp_pitch" kp="20" kv="0.2" forcerange="-0.1 0.1"/>
+    <position name="rh_pinky_mcp_pitch" joint="rh_pinky_mcp_pitch" kp="20" kv="0.2" forcerange="-0.1 0.1"/>
+  </actuator>
+</mujoco>

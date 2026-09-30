@@ -1,0 +1,13 @@
+# robonix/skill/manipulation/list_skills — 技能清单查询
+[contract]
+id      = "robonix/skill/manipulation/list_skills"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/ListSkills.srv"
+description = "列出本机器人当前可调用的全部技能 (中文名 + 调用方式). 用户问\"你有哪些技能/你能做什么\"时调用."
+
+[mode]
+type = "rpc"
+
+[semantics]
+user_invocable = true

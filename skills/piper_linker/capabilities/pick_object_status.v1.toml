@@ -1,0 +1,10 @@
+# pick_object 的状态轮询端点 (executor 依据 <contract_id>/status 判定异步)
+[contract]
+id      = "robonix/skill/manipulation/pick_object/status"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/GetTaskStatus.srv"
+description = "抓取任务状态: {known, state, detail}"
+
+[mode]
+type = "rpc"

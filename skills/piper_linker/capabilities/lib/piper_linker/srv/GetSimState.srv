@@ -1,0 +1,4 @@
+# robonix/skill/manipulation/sim_state — 查询仿真状态
+---
+string summary                 # 人读摘要: 时间/末端位置/接触数
+string state_json              # 原始状态 JSON (qpos/ctrl/ncon/force/eef/...)

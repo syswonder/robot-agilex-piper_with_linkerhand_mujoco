@@ -1,0 +1,13 @@
+# robonix/skill/manipulation/place_object — 放置 (异步)
+[contract]
+id      = "robonix/skill/manipulation/place_object"
+version = "1"
+kind    = "skill"
+idl     = "piper_linker/srv/PlaceObject.srv"
+description = "把手上的物体放到指定放置区 (左侧/中间/右侧). 异步: 立即返回 run_id, executor 自动轮询 /status."
+
+[mode]
+type = "rpc"
+
+[semantics]
+user_invocable = true

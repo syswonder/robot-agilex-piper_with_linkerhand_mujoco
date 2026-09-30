@@ -1,0 +1,1180 @@
+"""Piper + LinkerHand O6 抓取/放置后端.
+
+在 MuJoCo 仿真进程内运行, 直接被 server.py 的物理循环逐帧驱动, 对外通过
+HTTP API (/manipulation/*) 暴露能力. Robonix skill 只是这一层的薄封装 ——
+对应真机部署里 "skill 调 SDK/驱动 (臂走 CAN, 右手走 Modbus), 驱动做运动" 的分工.
+
+运动学
+------
+臂 6 关节用阻尼最小二乘 (DLS) + 线搜索 + 随机重启求逆解, 一次解出目标
+关节向量, 再按速度限幅插值下发到位置执行器. 不用雅可比伺服: 该臂手腕在
+home 位姿处 j4/j6 轴共线 (奇异), 纯伺服会在奇异点附近震荡.
+
+抓取
+----
+**掌面放平的水平包络抓取**, 与真机 `catch_with_linker_hand_flat.py` 的 direct_down
+模式同一个序列: 原地把腕部定成平抓朝向 → 张手 → 到抓取点上方 → 垂直下降到抓取
+高度 →  掌心对准 (笛卡尔闭环补偿关节静差) → 握拳 → 触觉判定 → 原姿态垂直抬起。
+末端换成灵巧手后不能用指尖朝下的垂直姿态, 而是腕部按示教定型、掌面平行桌面,
+手从侧面水平过去把物体包进掌腔再合拢。
+
+抓取点在 hand 基座坐标系里固定为 (b, 0, a):
+
+    p_grasp = p_hand + a * ez_hand + b * ex_hand
+
+ez = 指尖方向 (水平), ex = 掌面法线 (朝下). a/b 由 MJCF 网格实测 (tools/fit_grasp.py):
+自由握拳时手指会插进物体表面 2~4mm 的那个位置 —— 这点干涉量就是位置伺服压出来的
+夹持力来源。
+
+**抓持就是手指摩擦夹持**: 手指按真实行程握拳, 被物体挡住停在半路, 指关节力矩
+上限 0.1Nm (scene.xml, 约 2.5N 指尖力) 压出法向力, 摩擦撑住物体。物理解算全程
+开着、物体碰撞全程参与, 没有任何"吸附"或约束帮忙 —— 抓没抓住由接触点/接触力
+(触觉判定, 对应真机 `check_grasped()`) 和"抬起后物体跟不跟手"判定。
+抓不住的组合就是真失败, 跟真机一样。
+"""
+from __future__ import annotations
+
+import logging
+import math
+import time
+import uuid
+
+import mujoco
+import numpy as np
+
+log = logging.getLogger("manipulation")
+
+# ── 常量 ─────────────────────────────────────────────────────────────────────
+HAND_BODY = "rh_hand_base_link"
+ARM_DOF = 6
+# 抓取几何: 全部由 MJCF 实测得到 (见 tools/), 对应真机
+# catch_with_linker_hand_flat.py 的"掌面放平、水平包络抓取"。
+#   ez = 指尖方向    ex = 掌面法线 (掌心朝向)
+# 抓取点是扫出来的 (tools/fit_grasp.py): 用**自由握拳**的手部网格顶点云, 量
+# "这个位置放物体, 手指不受阻的话会插进去多少"。判据不是"不穿模"也不是"刚好
+# 贴上" —— 刚好贴上时夹持力为 0, 提不起东西; 要的是手指压上去能夹住。
+# 手指和拇指必须同时进来: 旧常数 (A=0.075/B=0.055) 下拇指离物体 30mm 以上,
+# 四指压上去只是把物体往外推, 根本没有"捏"住。
+# 物体竖直方向 = 掌面法线方向, 所以算间隙时物体的半高落在 hand 系 x 轴。
+A_FINGER = 0.105      # 手基座 → 抓取点, 沿指尖方向
+B_PALM = 0.060        # 手基座 → 抓取点, 沿掌面法线
+GRASP_UP = 0.015      # 抓取点相对物体中心抬高 (必须 == PLACE_CLEARANCE, 见 _place_target)
+HEADING_OFFSET_DEG = 0.0   # 平抓朝向 = 抓取点方位角 + 该偏移
+                           # 真机有 4.2° 的"示教走廊偏移"(catch_with_linker_hand_flat.py
+                           # 的 linker_hand_flat_heading_offset_deg), 是补偿示教基准
+                           # 姿态的实机参数; 仿真里物体位姿是真值, 不需要, 取 0
+APPROACH_LIFT = 0.060      # 接近/抬起高度 (相对抓取位)
+PLACE_LIFT = 0.140         # 转移到放置点上方时抬离台面
+PLACE_CLEARANCE = 0.012    # 松手时物体底面离台面的余量 (见 _place_target)。
+                           # 高一点安全 (闭环对位在 z 上收敛不到那么细), 低一点稳
+                           # —— 9cm 高的圆柱从 15mm 落下会倒, 倒了就滚出 6cm 外
+
+HAND_OPEN = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+# 握拳 = 真机 hand.close_fist() 的 O6 官方握拳姿态 (与 server.py 页面"握拳"预设
+# 同一组)。拇指旋转必须给到 ~1.3 —— 给 0.15 时拇指整个翘在掌外, 对握根本合不上,
+# 四指只会把物体推走 (tools/fit_grasp.py --thumb 扫出来的)。
+# 手指会被物体挡住停在半路, 由位置伺服压出夹持力, 所以给满行程是对的。
+HAND_CLOSED = [1.30, 0.58, 1.60, 1.60, 1.60, 1.60]
+# 合指后判定"手里有东西"的触觉阈值 (对应真机 hand.check_grasped()):
+# 接触点个数 + 接触法向力合计。实测夹住时 3~17 个点、合力 0.5~8N (方/长方体
+# 面接触点多, 圆柱是线接触点少, 取 3 兜住最差的那个); 没夹住时 0~2 个点、
+# 合力 ~0 —— 真正兜底的是"抬起后物体跟不跟手", 这两条只是提前拦住明显没夹住。
+GRASP_CONTACT_MIN = 3
+GRASP_FORCE_MIN = 0.3      # N (手-物接触法向力合计)
+
+ARM_VEL = 1.2         # 关节指令限速 (rad/s, 仿真时间)
+ARM_VEL_CARRY = 0.30   # 手上夹着东西时限速 (实测再快会在指间打滑)
+HAND_VEL = 2.0
+
+# 物体: 键为仿真名, 别名供 VLM 用中文/简称指代
+OBJECTS: dict[str, dict] = {
+    "task_red_cube": {
+        "label_zh": "红色方块", "color": "red", "shape": "cube",
+        "aliases": ["红色方块", "红方块", "红色", "红的", "cube", "red", "red cube", "红色立方体"],
+    },
+    "task_green_box": {
+        "label_zh": "绿色长方体", "color": "green", "shape": "box",
+        "aliases": ["绿色长方体", "绿盒子", "绿色方块", "绿色", "绿的", "green", "green box", "绿色积木"],
+    },
+    "task_blue_cylinder": {
+        "label_zh": "蓝色圆柱", "color": "blue", "shape": "cylinder",
+        "aliases": ["蓝色圆柱", "蓝圆柱", "蓝瓶子", "蓝色", "蓝的", "cylinder", "blue", "blue cylinder"],
+    },
+}
+
+# 放置区: 场景里的纯视觉标记 (place_left/center/right)
+PLACES: dict[str, dict] = {
+    "left":   {"label_zh": "左侧", "aliases": ["左", "左边", "左侧", "左手边", "left"]},
+    "center": {"label_zh": "中间", "aliases": ["中间", "中央", "中", "center", "middle"]},
+    "right":  {"label_zh": "右侧", "aliases": ["右", "右边", "右侧", "右手边", "right"]},
+}
+
+
+def _normalize(text: str) -> str:
+    return "".join(ch for ch in (text or "").strip().lower() if ch not in " \t_-")
+
+
+def resolve_object(text: str) -> str | None:
+    """把用户/VLM 给的物体名解析成仿真 body 名."""
+    key = _normalize(text)
+    if not key:
+        return None
+    for name, meta in OBJECTS.items():
+        if key in (_normalize(name), _normalize(meta["label_zh"])):
+            return name
+        if any(key == _normalize(a) for a in meta["aliases"]):
+            return name
+    # 宽松匹配: 只要包含颜色词
+    for name, meta in OBJECTS.items():
+        if meta["color"] in key:
+            return name
+    for name, meta in OBJECTS.items():
+        if key and key in _normalize(meta["label_zh"]):
+            return name
+    return None
+
+
+def resolve_place(text: str) -> str | None:
+    """把放置位置解析成 PLACES 的键."""
+    key = _normalize(text)
+    if not key:
+        return None
+    for name, meta in PLACES.items():
+        if key == name or key == _normalize(meta["label_zh"]):
+            return name
+        if any(key == _normalize(a) for a in meta["aliases"]):
+            return name
+    for name, meta in PLACES.items():
+        if key and (key in _normalize(meta["label_zh"]) or _normalize(meta["label_zh"]) in key):
+            return name
+    return None
+
+
+# ── 运动学 ───────────────────────────────────────────────────────────────────
+class Kinematics:
+    """臂 6 关节的 FK/IK (针对方程组内嵌模型, 无第三方依赖).
+
+    用**独立的 MjData** 求逆解: FK/Jacobian 都要改 qpos 并 mj_forward,
+    若直接在仿真 data 上做, 求解过程会把真实状态改掉 (曾经踩过).
+    """
+
+    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
+        self.m = model
+        self.d = data                    # 只读: 取物体/接触等实时量
+        self.kd = mujoco.MjData(model)   # 求解用的临时数据
+        # 雅可比缓冲区: 逆解一次要算上千次, 每次新建 (3×nv) 数组的分配开销可观
+        self._jacp = np.zeros((3, model.nv))
+        self._jacr = np.zeros((3, model.nv))
+        # 逆解热循环里全是 6×6 的小矩阵运算, numpy 的"每次调用开销"才是瓶颈:
+        # 预分配 J/A 两个缓冲区, 少两次分配+拷贝
+        self._J = np.zeros((6, ARM_DOF))
+        self._A = np.zeros((6, 6))
+        self.hand = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, HAND_BODY)
+        self.lo = model.jnt_range[:ARM_DOF, 0].copy()
+        self.hi = model.jnt_range[:ARM_DOF, 1].copy()
+        # 初值要覆盖 joint1 (底座回转): 全挤在 0 附近时, 目标偏到 y 方向就
+        # 找不到解 (实测红方块在 y=-0.13 处直接报 28mm 不可达)
+        # 逆解卡住时的随机重启用固定种子的独立发生器: 同一串指令必须走出同一条
+        # 轨迹 —— 用全局 np.random 的话, 同一份代码两次跑出来的解不一样, 审计
+        # 和复现都成了抽奖
+        self.rng = np.random.default_rng(0)
+        self.seeds = [model.key("home").qpos[:ARM_DOF].copy()]
+        for q1 in (-1.2, -0.6, 0.0, 0.6, 1.2):
+            for q2, q3 in ((1.8, -1.2), (2.1, -1.5), (2.3, -1.7)):
+                for q5 in (0.8, 0.0, -0.6):
+                    self.seeds.append(np.array([q1, q2, q3, 0.0, q5, 0.0]))
+
+    def fk(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """只算运动学, 不做碰撞检测.
+
+        mj_forward 会连带跑碰撞检测 (本模型 120 个 geom, 含网格), 单次几百微秒;
+        逆解一次要算上千次 FK, 用 mj_forward 会让单次求解涨到好几秒, 直接把
+        物理循环卡住。mj_jacBody 只需要 xpos/xquat/xmat + cdof, 这两个函数就够。
+        """
+        self.kd.qpos[:ARM_DOF] = q
+        mujoco.mj_kinematics(self.m, self.kd)
+        mujoco.mj_comPos(self.m, self.kd)
+        return self.kd.xpos[self.hand].copy(), self.kd.xquat[self.hand].copy()
+
+    def default_seeds(self) -> list:
+        """默认初值表: 当前构型 / 上次的解 (更近, 优先) + 固定网格."""
+        seeds = [self.d.qpos[:ARM_DOF].copy()]
+        if self._last_q is not None:
+            seeds.insert(0, self._last_q.copy())
+        seeds.extend(self.seeds)
+        return seeds
+
+    def _err(self, q, tp, tq, wrot):
+        p, qt = self.fk(q)
+        e = np.zeros(6)
+        e[:3] = tp - p
+        r = np.zeros(3)
+        mujoco.mju_subQuat(r, tq, qt)
+        e[3:] = wrot * r
+        return e
+
+    def _err_kin_only(self, q, tp, tq, wrot):
+        """只跑 mj_kinematics 的误差 (线搜索用).
+
+        mj_comPos (算复合惯量, 给雅可比用的 cdof) 在逆解里是最大的一笔开销;
+        线搜索只比较"哪个步长更优", 不需要 cdof —— 接受步长后的下一次迭代
+        开头再补一次 mj_comPos 就行。实测这一下把单次求解从 ~32ms 压到 ~10ms。
+        """
+        self.kd.qpos[:ARM_DOF] = q
+        mujoco.mj_kinematics(self.m, self.kd)
+        e = np.zeros(6)
+        e[:3] = tp - self.kd.xpos[self.hand]
+        r = np.zeros(3)
+        mujoco.mju_subQuat(r, tq, self.kd.xquat[self.hand])
+        e[3:] = wrot * r
+        return e
+
+    # 选解用的代价: 位置误差(m) + ROT_TO_M * 姿态误差(rad).
+    # 不能用 6 维误差向量的范数 —— 那里面 0.11rad 和 11cm 等价, 会把
+    # "位置差 12cm 但转得准"的解判成更优, 抓取直接抓空。
+    ROT_TO_M = 0.08          # 0.1rad 姿态误差 ≈ 8mm 位置误差
+    LIMIT_MARGIN = 0.15      # 解离关节限位少于这么多 rad 就扣分
+    LIMIT_TO_M = 0.06        # 贴着限位的代价 (m/rad): 腕部 j5 只有 kp=10,
+                             # 顶在限位上时位置伺服拉不动, 残差会一直挂着
+
+    # 单次逆解的时间预算 (秒). 多初值搜索要跑几十个初值 × 几百次迭代, 台面
+    # 外侧那种"差一点够得着"的目标会把整张初值表跑穿 —— 实测单次最长 4.2s,
+    # 而逆解是在物理循环里调的, 直接卡住整个仿真: 窗口画面卡顿、MJPEG 掉帧、
+    # 录制出来的视频一顿一顿。超时就交回当前最优解, MoveArm 本来就是按误差
+    # 判可达的, 差一点也能接着走 (真机伺服也一样会差一点)。
+    SOLVE_BUDGET_S = 5.0
+    # 一轮 update() 里**所有**逆解加起来的上限, 按**仿真时间**折算:
+    # 每推进 1ms 仿真时间, 允许花 IK_BUDGET_RATIO ms 墙钟解逆解。
+    # 用固定墙钟数不行 —— 服务端每 2ms 一轮、离线回放每 10ms 一轮, 固定值时
+    # 两种频率下"解了多少初值 / 走了多少仿真时间"差 5 倍, 结果一个 9/9 一个 7/9。
+    IK_BUDGET_RATIO = 1000.0
+    ROUND_BUDGET_S = 5.0       # 兜底上限 (单轮最多这么多秒)
+
+    def solve(self, tp, tq, wrot: float = 0.5, iters: int = 300,
+              budget_s: float | None = None, seeds: list | None = None,
+              seed_start: int = 0):
+        """返回 (q, pos_err_m, rot_err_rad). 多初值取最优, 位置优先.
+
+        budget_s:   本次求解的墙钟预算; 超了就返回目前最好的解。
+        seeds:      初值表; 分帧续解时由调用方**固定住**传进来 —— 默认表里
+                    头两项是"当前构型/上次的解", 每解一次就变, 游标就对不上了。
+        seed_start: 从第几个初值开始扫 (配合 last_seed_index 做"分帧续解":
+                    每帧只花小几十毫秒, 没解好下一帧接着扫, 既不卡帧也不掉精度)。
+        """
+        tp = np.asarray(tp, dtype=float)
+        tq = np.asarray(tq, dtype=float)
+        now = time.perf_counter()
+        deadline = now + (self.SOLVE_BUDGET_S if budget_s is None else budget_s)
+        if self.round_deadline is not None:
+            deadline = min(deadline, self.round_deadline)
+            if deadline <= now:
+                deadline = now + 1e-4    # 本轮额度用光: 不再扫, 下一帧接着来
+        # 初值按"离当前构型近"排序: 关节空间插值走的是首解到目标的直线,
+        # 若解出来的构型和当前差很远, 插值路径会在笛卡尔空间里扫一大圈
+        # (实测会从物体上方扫过去把物体撞倒)。先试当前构型, 收敛就停。
+        if seeds is None:
+            seeds = self.default_seeds()
+        best_q, best_e, best_score = None, None, float("inf")
+        self.last_seed_index = len(seeds)
+        self.scan_complete = True
+        if seed_start >= len(seeds):
+            # 游标已经越过表尾 (上一轮扫完了): 拿当前构型评估一个结果交差,
+            # 让调用方看到真实的误差, 而不是拿到 None 崩掉
+            best_q = np.clip(self.d.qpos[:ARM_DOF].copy(), self.lo, self.hi)
+            best_e = self._err(best_q, tp, tq, wrot)
+            self.last_truncated = False
+            return best_q, float(np.linalg.norm(best_e[:3])), float(np.linalg.norm(best_e[3:]))
+        for i in range(seed_start, len(seeds)):
+            if time.perf_counter() > deadline:
+                # 预算到点: **不能**把当前这个初值算作已扫 —— 它一次迭代都还没跑。
+                # 记成已扫的话, 接着解时就会跳过它, 等于白扔一个初值 (实测连着
+                # 几个预算耗尽的帧, 整张初值表被"扫"完却一个都没真解, 抓取直接抓空)
+                self.last_seed_index = i
+                self.scan_complete = False
+                break
+            seed = seeds[i]
+            q, e = self._solve_one(tp, tq, seed, wrot, iters, deadline)
+            self.last_seed_index = i + 1     # 这个初值解完了 (哪怕只解了一半)
+            margin = np.minimum(q - self.lo, self.hi - q)
+            penalty = float(np.maximum(0.0, self.LIMIT_MARGIN - margin).sum())
+            score = float(np.linalg.norm(e[:3]) + self.ROT_TO_M * np.linalg.norm(e[3:])
+                          + self.LIMIT_TO_M * penalty)
+            if score < best_score:
+                best_q, best_e, best_score = q, e, score
+            if np.linalg.norm(e[:3]) < 6e-3 and np.linalg.norm(e[3:]) < 2.5e-2:
+                break            # 够用就停 (MoveArm 的可达判据是 22mm/0.30rad)
+
+        # 姿态精修: 多初值搜索偏向"位置准", 有时会交出一个位置很准但姿态差
+        # 0.1rad 以上的解 —— 手掌姿态差 7°, 指尖就偏出 1cm, 直接从物体旁边
+        # 擦过去。这里从上一步的解出发, 用偏重姿态的目标再迭代一轮, 位置只要
+        # 不退化就采纳。
+        if (best_q is not None and np.linalg.norm(best_e[3:]) > 3e-2
+                and time.perf_counter() < deadline):
+            q2, e2 = self._solve_one(tp, tq, best_q, max(wrot, 4.0), 250, deadline)
+            if (np.linalg.norm(e2[:3]) <= max(np.linalg.norm(best_e[:3]), 0.012)
+                    and np.linalg.norm(e2[3:]) < np.linalg.norm(best_e[3:])):
+                best_q, best_e = q2, e2
+        # 只有"扫完整张表"的结果才配当下一步的热初值: 截断交回来的解往往只是
+        # 半收敛的, 拿它当首初值会把后面每一步都带偏 (实测会一路偏到"不可达")
+        if self.scan_complete:
+            self._last_q = best_q
+        # 这次是被预算截断的吗? (MoveArm 据此决定要不要下一帧接着解)
+        self.last_truncated = time.perf_counter() >= deadline - 1e-9
+        return best_q, float(np.linalg.norm(best_e[:3])), float(np.linalg.norm(best_e[3:]))
+
+    _last_q: np.ndarray | None = None
+    last_truncated = False                # 上次 solve() 是否被预算截断
+    last_seed_index = 0                   # 上次扫到第几个初值 (分帧续解用)
+    round_deadline: float | None = None   # 本轮 update() 的逆解总截止时刻
+    scan_complete = True                  # 上次 solve() 是否把初值表扫完了
+
+    def _solve_one(self, tp, tq, seed, wrot, iters, deadline=None):
+        q = np.clip(np.array(seed, dtype=float), self.lo, self.hi)
+        e = self._err(q, tp, tq, wrot)
+        cost = float(e @ e)
+        best_q, best_cost = q.copy(), cost
+        lam, stall = 0.08, 0
+        for _iter in range(iters):
+            if deadline is not None and (_iter & 7) == 0 and time.perf_counter() > deadline:
+                break            # 预算到了, 交回这一轮迄今为止最好的解
+            # 线搜索里只跑了 mj_kinematics, 这里补上 mj_comPos 让 cdof 与当前 q 一致
+            mujoco.mj_comPos(self.m, self.kd)
+            jacp, jacr = self._jacp, self._jacr
+            mujoco.mj_jacBody(self.m, self.kd, jacp, jacr, self.hand)
+            J = self._J
+            J[:3, :] = jacp[:, :ARM_DOF]
+            J[3:, :] = wrot * jacr[:, :ARM_DOF]
+            A = self._A
+            np.matmul(J, J.T, out=A)
+            A[0, 0] += lam * lam; A[1, 1] += lam * lam; A[2, 2] += lam * lam
+            A[3, 3] += lam * lam; A[4, 4] += lam * lam; A[5, 5] += lam * lam
+            dq = J.T @ np.linalg.solve(A, e)
+            n = float(np.linalg.norm(dq))
+            if n > 0.3:
+                dq *= 0.3 / n
+            improved = False
+            for alpha in (1.0, 0.5, 0.25, 0.1):
+                qn = np.clip(q + alpha * dq, self.lo, self.hi)
+                en = self._err_kin_only(qn, tp, tq, wrot)
+                cn = float(en @ en)
+                if cn < cost - 1e-12:
+                    q, e, cost, improved = qn, en, cn, True
+                    break
+            if improved:
+                if cost < best_cost:
+                    best_q, best_cost = q.copy(), cost
+                lam, stall = max(lam * 0.7, 0.02), 0
+            else:
+                lam = min(lam * 2, 5.0)
+                stall += 1
+                if stall > 20:
+                    q = np.clip(best_q + self.rng.uniform(-0.8, 0.8, ARM_DOF), self.lo, self.hi)
+                    e = self._err(q, tp, tq, wrot)
+                    cost, lam, stall = float(e @ e), 0.08, 0
+            if np.linalg.norm(e[:3]) < 5e-4 and np.linalg.norm(e[3:]) < 5e-3:
+                return q, e
+        return best_q, self._err(best_q, tp, tq, wrot)
+
+    @staticmethod
+    def grasp_frame(theta: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """平抓坐标系: 返回 (quat, ez, ex).
+
+        ez = 指尖方向 (水平, 朝 theta 方位), ex = 掌面法线 (竖直朝下).
+
+        对应真机 catch_with_linker_hand_flat.py 的"水平包络抓取": 末端换成灵巧手
+        后不能用指尖朝下的垂直姿态, 而是 J5/J6 按示教钉死、**掌面放平 (平行桌面)**,
+        手从侧面水平过去, 把物体包在掌腔里再合拢。
+        """
+        ex = np.array([0.0, 0.0, -1.0])
+        ez = np.array([math.cos(theta), math.sin(theta), 0.0])
+        ey = np.cross(ez, ex)
+        quat = np.zeros(4)
+        mujoco.mju_mat2Quat(quat, np.column_stack([ex, ey, ez]).flatten())
+        return quat, ez, ex
+
+    @staticmethod
+    def heading_for(p_obj) -> float:
+        """平抓朝向 = 抓取点方位角 + 示教偏移 (与真机同一套规则)."""
+        p = np.asarray(p_obj, dtype=float)
+        return math.atan2(p[1], p[0]) + math.radians(HEADING_OFFSET_DEG)
+
+    def grasp_offset(self, obj: str | None = None) -> tuple[float, float]:
+        """该物体的抓取点 (沿指尖 A, 沿掌面法线 B)."""
+        if obj and obj in OBJECTS and "grasp" in OBJECTS[obj]:
+            return OBJECTS[obj]["grasp"]
+        return A_FINGER, B_PALM
+
+    def hand_for_object(self, p_obj, lift: float = 0.0, grasp_up: float | None = None,
+                        obj: str | None = None):
+        """由物体位置反解手基座目标位姿 (掌面放平的平抓姿态).
+
+        lift:     世界系 +Z 抬高 (接近点/转移点用)
+        grasp_up: 抓取接触点相对物体中心抬高多少, 默认 GRASP_UP;
+                  放置时传 0 —— 那时要把物体放到静置高度, 不该再抬高。
+        """
+        p = np.asarray(p_obj, dtype=float)
+        quat, ez, ex = self.grasp_frame(self.heading_for(p))
+        up = GRASP_UP if grasp_up is None else grasp_up
+        a, b = self.grasp_offset(obj)
+        grasp_pt = p + np.array([0.0, 0.0, lift + up])
+        return grasp_pt - a * ez - b * ex, quat
+
+
+# ── 运动步骤 ─────────────────────────────────────────────────────────────────
+class MotionError(RuntimeError):
+    """动作无法完成 (目标不可达 / 超时). 由 update() 捕获并置任务为 FAILED."""
+
+
+class _Step:
+    """状态机的一个阶段: tick() 返回 True 表示完成."""
+
+    name = "step"
+
+    def __init__(self, timeout: float = 15.0) -> None:
+        self.timeout = timeout
+        self.t0 = None
+
+    def tick(self, ctl: "Manipulator", dt: float, nsteps: int) -> bool:
+        raise NotImplementedError
+
+    def expired(self, ctl: "Manipulator", dt: float) -> bool:
+        if self.t0 is None:
+            self.t0 = ctl.sim_time
+        return (ctl.sim_time - self.t0) > self.timeout
+
+
+class MoveArm(_Step):
+    # 逆解分帧续解: 初值表约 50 个、一个初值 30ms —— 一帧解不完就下一帧**从
+    # 断点接着扫**, 且"没扫完整张表就不采纳当前结果", 所以精度和不限时完全一致,
+    # 只是这一步动作晚几十毫秒开始; 被限住的只有"单帧最多花多少墙钟时间解逆解"
+    SOLVE_TRIES = 120
+    SOLVE_BUDGET = 0.10         # 每帧给逆解的墙钟预算 (秒)
+
+    """解 IK 并把臂插值到目标手基座位姿.
+
+    位置执行器在腕部 (kp=10/40) 存在稳态误差: 单靠比例项, 关节会停在离目标
+    0.03~0.07rad 的地方。这里对关节误差做慢积分 (抗饱和限幅 ±0.15rad) 补到
+    指令上, 把稳态误差压到 <5mrad, 同时不改动官方 MJCF 的执行器参数。
+    """
+
+    # 积分补偿: 腕部 j5 (kp=10) 带手负重时稳态误差约 0.05rad, 补上它能让指令
+    # 更贴近目标。但它本身是个慢极限环源 —— 实测静止时关节速度会维持在
+    # 0.08~0.10rad/s (肉眼可见的轻微抖动)。落点精度现在由抓取后的笛卡尔闭环
+    # 对位保证, 不依赖它, 所以默认关掉 (RATE=0)。要重新打开就把 RATE 调到 0.5。
+    BIAS_LIMIT = 0.06
+    BIAS_RATE = 0.0          # 1/s
+
+    def __init__(self, pose_fn, tol: float = 0.010, rtol: float = 0.10,
+                 timeout: float = 15.0, reach_tol: float = 0.022,
+                 contact_stop_obj: str | None = None, soft: bool = False):
+        super().__init__(timeout)
+        self.pose_fn = pose_fn
+        self.seed_list = None       # 本步固定的初值表
+        self.seed_cursor = 0        # 已扫过的初值个数 (分帧续解)
+        self.cand_i = 0             # 正在试第几个候选位姿
+        self.tries = 0
+        self.tol, self.rtol = tol, rtol
+        self.reach_tol = reach_tol
+        self.contact_stop_obj = contact_stop_obj
+        # soft: 收尾动作 (撤离/抬起), 差一点没到位不算任务失败
+        self.soft = soft
+        self.q = None
+
+    SOLVE_BUDGET = 1.0         # 后台线程里单次求解的墙钟上限 (秒); 正常 30ms 就完
+
+    def tick(self, ctl, dt, nsteps):
+        if self.q is None:
+            cands = self.pose_fn()
+            if not isinstance(cands, list):
+                cands = [cands]
+            # 逆解每帧只给一点点预算: 单次求解 30ms 起、难解的目标实测 4.2s, 而它
+            # 是在物理循环里调的 —— 同步跑就是画面卡死、录制掉帧。预算内没解好
+            # 就这一帧不推进, 下一帧**从上次断的初值接着扫**, 所以精度不掉,
+            # 只是这一段动作晚几百毫秒开始。
+            best = None                      # (pe, q, pe, re)
+            while self.cand_i < len(cands):
+                tp, tq = cands[self.cand_i]
+                if self.seed_list is None:
+                    # 初值表在这一轮里固定住: 续解靠"扫到第几个"的游标,
+                    # 表一变 (头两项是当前构型/上次的解) 游标就指歪了
+                    self.seed_list = ctl.kin.default_seeds()
+                q, pe, re = ctl.kin.solve(tp, tq, budget_s=self.SOLVE_BUDGET,
+                                          seeds=self.seed_list,
+                                          seed_start=self.seed_cursor)
+                self.seed_cursor = ctl.kin.last_seed_index
+                if not ctl.kin.scan_complete and not (
+                        pe <= self.reach_tol and re <= 0.30):
+                    # 初值表还没扫完 (这一帧预算用光了): 这一步先不推进, 下一帧
+                    # **从断点接着扫**。最终拿到的解和不限时跑出来的一模一样
+                    # (截断的解绝不会被采纳), 区别只是这一步晚几十毫秒开始 ——
+                    # 实测"截断就采纳"会让细粒度控制路径掉到 7/9, "扫完再采纳"
+                    # 两种粒度都是 9/9
+                    return False
+                if pe <= self.reach_tol and re <= 0.30:
+                    best = (pe, q, pe, re)
+                    break
+                if best is None or pe < best[0]:
+                    best = (pe, q, pe, re)
+                if self.seed_cursor >= len(self.seed_list):
+                    self.cand_i += 1          # 这个候选位姿扫完了, 换下一个
+                    self.seed_cursor = 0
+                    self.seed_list = None
+                    continue
+                break
+            if best is None:
+                raise MotionError("逆解没有任何候选初值可用")
+            _, q, pe, re = best
+            if (self.tries < self.SOLVE_TRIES and self.cand_i < len(cands)
+                    and (pe > self.reach_tol or re > self.rtol)):
+                self.tries += 1
+                return False                  # 下一帧接着扫初值 (这一帧不推进)
+            if pe > self.reach_tol or re > self.rtol:
+                raise MotionError(
+                    f"目标位姿不可达 (位置误差 {pe*1000:.0f}mm, 姿态误差 {re:.2f}rad): "
+                    f"目标点应在臂的工作空间内")
+            self.q = q
+        # 抓取反射: 手掌已到物体上方、手指一碰到物体就停, 避免继续下压把物体推走
+        if self.contact_stop_obj and ctl.object_hand_contacts(self.contact_stop_obj) > 0 \
+                and ctl.object_in_palm_distance(self.contact_stop_obj) < 0.08:
+            return True
+        # 积分补偿存在 Manipulator 上, 跨步骤延续: 每个小航点都是一个独立
+        # MoveArm, 若每段都从 0 重新积分, 段与段之间指令会跳一整份补偿量
+        # (腕部可达 0.16rad), 看上去就是机械臂一颤一颤。
+        # 只在"指令已经追上目标"时才积分 (抗饱和): 运动过程中就积累的话,
+        # 到位时补偿已经过量, 会在 kp=10 的腕关节上激起几秒周期的极限环。
+        cmd = np.clip(self.q + ctl.arm_bias, ctl.kin.lo, ctl.kin.hi)
+        if float(np.abs(ctl.d.ctrl[:ARM_DOF] - cmd).max()) < 1e-3:
+            err = self.q - ctl.d.qpos[:ARM_DOF]
+            err = np.where(np.abs(err) < 2e-4, 0.0, err)   # 死区, 防积分抖动
+            ctl.arm_bias = np.clip(
+                ctl.arm_bias + err * (self.BIAS_RATE * dt * max(nsteps, 1)),
+                -self.BIAS_LIMIT, self.BIAS_LIMIT)
+        ctl.slew_arm(self.q + ctl.arm_bias, nsteps)
+        if ctl.arm_settled(self.q, self.tol, self.rtol, self.q + ctl.arm_bias):
+            return True
+        if self.expired(ctl, dt):
+            qerr = float(np.abs(ctl.d.qpos[:ARM_DOF] - self.q).max())
+            if self.soft:
+                log.warning("收尾动作未完全到位 (关节残差 %.3frad), 忽略", qerr)
+                return True
+            raise MotionError(f"运动超时 (关节残差 {qerr:.3f}rad)")
+        return False
+
+
+class SetHand(_Step):
+    def __init__(self, target, settle: float = 0.5, timeout: float = 6.0):
+        super().__init__(timeout)
+        self.target = list(target)
+        self.settle = settle
+        self.done_at = None
+
+    def tick(self, ctl, dt, nsteps):
+        ctl.slew_hand(self.target, nsteps)
+        if np.abs(ctl.d.ctrl[6:12] - np.array(self.target)).max() < 1e-3:
+            if self.done_at is None:
+                self.done_at = ctl.sim_time
+            if ctl.sim_time - self.done_at >= self.settle:
+                return True
+        if self.expired(ctl, dt):
+            raise MotionError("手部动作超时")
+        return False
+
+
+class GoHome(_Step):
+    """收尾回 home (真机脚本每轮结束同样 move_to_home).
+
+    不回的话手会停在放置点旁边, 蹭着刚放下的物体 —— 实测会在物体上蹭出
+    零点几到几毫米的穿模。收尾动作失败不算任务失败。
+    """
+
+    def __init__(self, timeout: float = 15.0):
+        super().__init__(timeout)
+
+    def tick(self, ctl, dt, nsteps):
+        ctl.slew_arm(ctl.park_q, nsteps)
+        if ctl.arm_settled(ctl.park_q, 0.05, 0.10):
+            return True
+        return self.expired(ctl, dt)
+
+
+class CheckGrasp(_Step):
+    """握拳后的"触觉判定" —— 对应真机 hand.check_grasped().
+
+    真机看指腹触觉传感器的压力; 这里等价地看手指/拇指跟物体之间的接触点数和
+    法向力合计。只看"物体中心离掌腔中心多远"会把"手指悬在物体外面 14mm"判成
+    抓到了 —— 那正是画面里隔空吸东西的来源。
+
+    两条判据都是硬判据 (抓不住就是失败, 跟真机 check_grasped() 返回 false
+    一样): 物体得落在掌腔附近, 手指/拇指得真的压住它。
+    """
+
+    def __init__(self, obj: str, tol: float = 0.055,
+                 min_contacts: int = GRASP_CONTACT_MIN, min_force: float = GRASP_FORCE_MIN):
+        super().__init__(timeout=1.0)
+        self.obj = obj
+        self.tol = tol
+        self.min_contacts = min_contacts
+        self.min_force = min_force
+        self.dist = 0.0
+        self.contacts = 0
+        self.force = 0.0
+
+    def tick(self, ctl, dt, nsteps):
+        self.contacts = ctl.object_hand_contacts(self.obj)
+        self.dist = ctl.object_in_palm_distance(self.obj)
+        self.force = ctl.object_hand_force(self.obj)
+        if self.dist > self.tol:
+            raise MotionError(
+                f"握拳后物体不在掌腔 (偏离 {self.dist*1000:.0f}mm > {self.tol*1000:.0f}mm): "
+                f"手没到抓取位")
+        if self.contacts < self.min_contacts or self.force < self.min_force:
+            raise MotionError(
+                f"触觉判定没过: 手-物接触 {self.contacts} 点 (期望≥{self.min_contacts}), "
+                f"法向力 {self.force:.2f}N (期望≥{self.min_force}N) —— 没夹住")
+        log.info("触觉判定: 接触 %d 点, 法向力 %.2fN", self.contacts, self.force)
+        return True
+
+
+class VerifyLift(_Step):
+    """提起后核对物体是否真的跟着手走 (看跟手程度, 不看绝对高度)."""
+
+    def __init__(self, obj: str, min_rise: float = 0.015):
+        super().__init__(timeout=1.0)
+        self.obj = obj
+        self.min_rise = min_rise
+        self.rise = 0.0
+        self.hand_rise = 0.0
+
+    def tick(self, ctl, dt, nsteps):
+        self.rise = ctl.object_rise(self.obj)
+        self.hand_rise = ctl.hand_rise()
+        return True
+
+
+class Release(_Step):
+    """松手: 只是把"手上拿着东西"的状态清掉.
+
+    物体怎么落下去由物理决定 —— 张手之后它就压在指尖上, 手指一松开
+    (0.1Nm 的小夹持力消失) 就自己落到台面上, 没有任何约束需要解除。
+    """
+
+    def __init__(self, obj: str):
+        super().__init__(timeout=1.0)
+        self.obj = obj
+
+    def tick(self, ctl, dt, nsteps):
+        ctl.held = None
+        return True
+
+
+# ── 主体 ─────────────────────────────────────────────────────────────────────
+class Manipulator:
+    """仿真进程内的抓取/放置后端. update() 由物理循环在持锁状态下调用."""
+
+    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, lock) -> None:
+        self.m, self.d, self.lock = model, data, lock
+        self.kin = Kinematics(model, data)
+        self.kin.round_deadline = None      # 每轮 update() 重设
+        self.sim_time = 0.0
+        self.tasks: dict[str, dict] = {}
+        self._order: list[str] = []
+        self._running: str | None = None
+        self._steps = None
+        self._step = None
+
+        # 手部几何 (含所有手指连杆) → 用于接触判定
+        hand_ids = {mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, HAND_BODY)}
+        changed = True
+        while changed:                              # 展开子树
+            changed = False
+            for b in range(model.nbody):
+                if b not in hand_ids and model.body_parentid[b] in hand_ids:
+                    hand_ids.add(b)
+                    changed = True
+        self.hand_bodies = hand_ids
+        self.hand_geoms = {g for g in range(model.ngeom)
+                           if model.geom_bodyid[g] in hand_ids}
+
+        self.obj_body = {n: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, n) for n in OBJECTS}
+        self.obj_geom = {n: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, n + "_geom") for n in OBJECTS}
+        self.obj_jnt = {n: model.body_jntadr[bid] for n, bid in self.obj_body.items()}
+        self.obj_dof = {n: model.jnt_dofadr[j] for n, j in self.obj_jnt.items()}
+        # 放置区中心: 取模型默认位姿 (body 是 world 的直接子节点, body_pos 即世界坐标);
+        # 不能用 data.xpos —— 构造时 mj_forward 还没跑过
+        self.place_pos = {p: model.body_pos[
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"place_{p}")].copy()
+            for p in PLACES}
+        self.held: str | None = None       # 当前手上的物体 (手指摩擦夹持)
+
+        self.park_q = model.key("home").qpos[:ARM_DOF].copy()
+        # 臂位置执行器的稳态误差积分补偿 (跨 MoveArm 步骤延续, 见 MoveArm.tick)
+        self.arm_bias = np.zeros(ARM_DOF)
+        self._slew_budget = 0.0
+        self._slew_budget_hand = 0.0
+
+        # 台面高度: 放置时物体中心要落在 台面 + 物体半高, 否则会压进桌面,
+        # 释放瞬间被求解器弹开 (圆柱 5cm 高, 按固定高度放会插进台面 1cm)
+        table_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "work_table")
+        table_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "table_top")
+        self.table_z = float(model.body_pos[table_bid][2] + model.geom_size[table_gid][2])
+
+
+    def object_half_height(self, obj: str) -> float:
+        gid = self.obj_geom[obj]
+        size = self.m.geom_size[gid]
+        return float(size[2] if self.m.geom_type[gid] == mujoco.mjtGeom.mjGEOM_BOX else size[1])
+
+    # ── 状态查询 ─────────────────────────────────────────────────────────────
+    def object_pos(self, obj: str) -> np.ndarray:
+        return self.d.xpos[self.obj_body[obj]].copy()
+
+    def object_quat(self, obj: str) -> np.ndarray:
+        return self.d.xquat[self.obj_body[obj]].copy()
+
+    def object_hand_contacts(self, obj: str) -> int:
+        g = self.obj_geom[obj]
+        n = 0
+        for i in range(self.d.ncon):
+            c = self.d.contact[i]
+            if (c.geom1 == g and c.geom2 in self.hand_geoms) or \
+               (c.geom2 == g and c.geom1 in self.hand_geoms):
+                n += 1
+        return n
+
+    def object_hand_force(self, obj: str) -> float:
+        """手-物接触的法向力合计 (N) —— 触觉判定的"压力"来源.
+
+        接触力要按接触坐标系取第 0 个分量 (法向), 不是力和向量的模:
+        切向摩擦也算进去的话, 手指只是搭在物体上滑一下就能凑够阈值。
+        """
+        g = self.obj_geom[obj]
+        total = 0.0
+        buf = np.zeros(6)
+        for i in range(self.d.ncon):
+            c = self.d.contact[i]
+            if (c.geom1 == g and c.geom2 in self.hand_geoms) or \
+               (c.geom2 == g and c.geom1 in self.hand_geoms):
+                mujoco.mj_contactForce(self.m, self.d, i, buf)
+                total += abs(float(buf[0]))
+        return total
+
+    def object_rise(self, obj: str) -> float:
+        return float(self.d.xpos[self.obj_body[obj]][2] - self._lift_base.get(obj, 0.0))
+
+    def hand_rise(self) -> float:
+        return float(self.d.xpos[self.kin.hand][2] - self._lift_base.get("__hand__", 0.0))
+
+    def _mark_lift_base(self, obj: str) -> None:
+        self._lift_base = getattr(self, "_lift_base", {})
+        self._lift_base[obj] = float(self.d.xpos[self.obj_body[obj]][2])
+        self._lift_base["__hand__"] = float(self.d.xpos[self.kin.hand][2])
+
+    def scene_objects(self) -> list[dict]:
+        """桌面上有什么: 物体清单 (含位置/尺寸/是否被抓起)."""
+        out = []
+        for name, meta in OBJECTS.items():
+            bid = self.obj_body[name]
+            gid = self.obj_geom[name]
+            gtype = int(self.m.geom_type[gid])
+            size = [round(float(s), 4) for s in self.m.geom_size[gid]]
+            out.append({
+                "name": name,
+                "label": meta["label_zh"],
+                "color": meta["color"],
+                "shape": meta["shape"],
+                "position": [round(float(v), 4) for v in self.d.xpos[bid]],
+                "quaternion": [round(float(v), 4) for v in self.d.xquat[bid]],
+                "size_m": size,
+                "on_table": bool(self.d.xpos[bid][2] < 0.30),
+                "grasped": self.held == name,
+                "geom_type": "box" if gtype == int(mujoco.mjtGeom.mjGEOM_BOX) else
+                             "cylinder" if gtype == int(mujoco.mjtGeom.mjGEOM_CYLINDER) else "other",
+            })
+        return out
+
+    def describe_table(self) -> str:
+        """给 LLM 用的一句中文描述."""
+        parts = []
+        for o in self.scene_objects():
+            loc = "已被抓起" if o["grasped"] else "在桌面上"
+            parts.append(f"{o['label']}({o['name']}) {loc}, 位置 x={o['position'][0]:.2f} "
+                         f"y={o['position'][1]:.2f} z={o['position'][2]:.2f}m")
+        zones = ", ".join(f"{meta['label_zh']}={p}" for p, meta in PLACES.items())
+        if not parts:
+            return "桌面上没有任务物体。"
+        return "桌面上有: " + "; ".join(parts) + f"。可放置区: {zones}。"
+
+    # ── 运动原语 ─────────────────────────────────────────────────────────────
+    def slew_arm(self, q_target: np.ndarray, nsteps: int) -> None:
+        """按 ARM_VEL 限速把指令推向目标.
+
+        限速用"本轮物理时间里还剩多少额度"算, 不是每个步骤各给一份: 一轮
+        update() 里可能连着推进好几个瞬时完成的步骤 (航点很短时很常见),
+        各给一份会让指令速度翻倍 —— 看上去就是机械臂一顿一顿地窜。
+        """
+        vel = ARM_VEL_CARRY if self.held else ARM_VEL
+        budget = self._slew_budget
+        step = min(budget, vel * self.m.opt.timestep * max(nsteps, 1))
+        cur = self.d.ctrl[:ARM_DOF]
+        delta = np.clip(q_target - cur, -step, step)
+        self._slew_budget = max(0.0, budget - float(np.abs(delta).max()))
+        self.d.ctrl[:ARM_DOF] = np.clip(cur + delta, self.kin.lo, self.kin.hi)
+
+    def slew_hand(self, target, nsteps: int) -> None:
+        step = min(self._slew_budget_hand,
+                   HAND_VEL * self.m.opt.timestep * max(nsteps, 1))
+        self._slew_budget_hand = max(0.0, self._slew_budget_hand - step)
+        cur = self.d.ctrl[ARM_DOF:12]
+        delta = np.clip(np.asarray(target) - cur, -step, step)
+        self.d.ctrl[ARM_DOF:12] = cur + delta
+
+    def arm_settled(self, q_target, tol: float, rtol: float, q_cmd=None) -> bool:
+        """q_target = 期望的关节角; q_cmd = 实际下发的指令 (含积分补偿).
+
+        判据只看"关节到位 + 基本停住": 指令项不再参与判定 —— 积分补偿持续
+        微调指令, 要求 ctrl == cmd 会永远不满足。
+        """
+        qerr = float(np.abs(self.d.qpos[:ARM_DOF] - q_target).max())
+        verr = float(np.abs(self.d.qvel[:ARM_DOF]).max())
+        # verr 卡到 0.03: 放宽到 0.08 时会在"其实还在动"的时候就宣布到位,
+        # 残余运动一直拖到下一步 (手指动作/下一步位移) 里去, 看起来就是抖。
+        # 再收紧到 0.02 会让腕部在贴着关节限位时反复超时判失败, 得不偿失
+        return qerr < tol and verr < 0.03
+
+    # ── 抓持约束 ─────────────────────────────────────────────────────────────
+    def object_in_palm_distance(self, obj: str) -> float:
+        """物体中心到"它该在的掌腔位置"的距离.
+
+        期望位置 = 手基座 + (B_PALM+GRASP_UP)*掌面法线 + A_FINGER*指尖方向
+        (抓取点在物体中心上方 GRASP_UP, 物体中心比抓取点低这么多)。
+
+        全部在 hand 基座坐标系里算: 指尖方向 = 局部 +Z, 掌面法线 = 局部 +X
+        (见 scene.xml 中手指关节轴), 所以只需要把手基座位姿求逆, 不要先把
+        grasp_frame 的世界向量再转一次。
+        """
+        inv = np.zeros(4)
+        mujoco.mju_negQuat(inv, self.d.xquat[self.kin.hand])
+        rel = np.zeros(3)
+        mujoco.mju_rotVecQuat(rel, self.object_pos(obj) - self.d.xpos[self.kin.hand], inv)
+        return float(np.linalg.norm(rel - np.array([B_PALM + GRASP_UP, 0.0, A_FINGER])))
+
+    # ── 任务状态机 ───────────────────────────────────────────────────────────
+    def start_pick(self, target: str) -> tuple[bool, str, str]:
+        obj = resolve_object(target)
+        if obj is None:
+            return False, "", f"没有识别到物体 '{target}'. 桌面上有: " + \
+                ", ".join(f"{m['label_zh']}({n})" for n, m in OBJECTS.items())
+        if self._running:
+            return False, "", f"已有任务在执行中 (run_id={self._running}), 请等它结束"
+        return self._submit(self._pick_seq(obj), f"抓取{OBJECTS[obj]['label_zh']}")
+
+    def start_place(self, location: str) -> tuple[bool, str, str]:
+        if self.held is None:
+            return False, "", "手上没有物体, 请先抓取"
+        place = resolve_place(location)
+        if place is None:
+            return False, "", f"没有识别到放置位置 '{location}'. 支持: 左侧(left)/中间(center)/右侧(right)"
+        if self._running:
+            return False, "", f"已有任务在执行中 (run_id={self._running}), 请等它结束"
+        obj = self.held
+        return self._submit(self._place_seq(obj, place),
+                            f"把{OBJECTS[obj]['label_zh']}放到{PLACES[place]['label_zh']}")
+
+    def start_pick_and_place(self, target: str, location: str) -> tuple[bool, str, str]:
+        obj = resolve_object(target)
+        place = resolve_place(location)
+        if obj is None:
+            return False, "", f"没有识别到物体 '{target}'"
+        if place is None:
+            return False, "", f"没有识别到放置位置 '{location}'"
+        if self._running:
+            return False, "", f"已有任务在执行中 (run_id={self._running})"
+        return self._submit(self._pick_and_place_seq(obj, place),
+                            f"抓取{OBJECTS[obj]['label_zh']}并放到{PLACES[place]['label_zh']}")
+
+    def _submit(self, gen, detail: str) -> tuple[bool, str, str]:
+        run_id = uuid.uuid4().hex[:8]
+        self.tasks[run_id] = {"state": "RUNNING", "detail": detail}
+        self._order.append(run_id)
+        self._running = run_id
+        self._steps = gen
+        self._step = None
+        self.arm_bias = np.zeros(ARM_DOF)
+        return True, run_id, detail
+
+    def task_status(self, run_id: str = "") -> dict:
+        rid = run_id or (self._order[-1] if self._order else "")
+        if not rid or rid not in self.tasks:
+            return {"known": False, "state": "UNKNOWN", "detail": "没有该任务", "run_id": rid}
+        t = self.tasks[rid]
+        return {"known": True, "state": t["state"], "detail": t["detail"], "run_id": rid}
+
+    def cancel(self) -> dict:
+        if self._running:
+            self.tasks[self._running].update(state="CANCELED", detail="已取消")
+            self.held = None
+            self._running, self._steps, self._step = None, None, None
+        return {"ok": True}
+
+    def reset_task_state(self) -> None:
+        """仿真复位时调用: 清空任务与手上的物体."""
+        self.held = None
+        self.arm_bias = np.zeros(ARM_DOF)
+        self._running, self._steps, self._step = None, None, None
+        for rid in self._order:
+            if self.tasks[rid]["state"] == "RUNNING":
+                self.tasks[rid].update(state="CANCELED", detail="仿真已复位")
+        self.kin._last_q = None
+
+    def _finish(self, state: str, detail: str) -> None:
+        if self._running:
+            self.tasks[self._running].update(state=state, detail=detail)
+        if state != "SUCCEEDED":
+            self.held = None
+        self._running, self._steps, self._step = None, None, None
+
+    # ── 动作序列 ─────────────────────────────────────────────────────────────
+    def _cartesian_move(self, target_fn, n: int = 8, tol: float = 0.010,
+                        timeout: float = 8.0, reach_tol: float = 0.026,
+                        soft: bool = False, rtol: float = 0.30):
+        """沿笛卡尔直线把运动拆成 n 段小位移.
+
+        位置执行器只能按关节走, 一次解出终点再让关节插值过去, 手在途中会大幅
+        摆动 (实测从 home 去抓取点时 z 在 0.17~0.36 之间来回荡), 扫到台面上的
+        物体就把它推走。拆成小段后每段只走几毫米, 轨迹基本贴着直线。
+
+        起点在生成器第一次被推进时读取 —— 那时上一段动作已经结束。
+        """
+        p_end, q_end = target_fn()
+        p0 = self.d.xpos[self.kin.hand].copy()
+        for k in range(1, n + 1):
+            p_k = p0 + (np.asarray(p_end) - p0) * (k / n)
+            yield MoveArm(lambda p=p_k, q=q_end: (p, q),
+                          tol=tol, timeout=timeout, reach_tol=reach_tol,
+                          rtol=rtol, soft=soft)
+
+    def _pin_wrist(self, obj: str):
+        """原地把腕部转到平抓朝向 (对应真机 arm.pin_wrist_in_place()).
+
+        必须**先**转腕再平移: 平抓朝向跟 home 差了近 90°, 边平移边翻腕的话,
+        张开的四指 (伸出 17cm) 会甩下来扫到台面或物体 —— 实测把物体推走 7cm
+        甚至扫倒。
+        """
+        _, tq = self.kin.hand_for_object(self.object_pos(obj), obj=obj)
+        # 关节容差松 (0.05): 位置伺服带着手部负载本来就到不了更准, 卡紧了只会
+        # 超时判失败; 位置由后面的笛卡尔闭环保证。
+        # soft: 真机 pin_wrist_in_place() 的返回值脚本也不检查 —— 定的成最好,
+        # 定不成还有后面那条"带着平抓朝向走到抓取点"的笛卡尔移动兜着, 不该
+        # 因此判任务失败 (home 是收平姿态时, 原地转腕本来就常常到不了位)。
+        yield MoveArm(lambda q=tq: (self.d.xpos[self.kin.hand].copy(), q),
+                      tol=0.050, timeout=10, reach_tol=0.030, rtol=0.30, soft=True)
+
+    def _align_hand(self, pose_fn, rounds: int = 5, tol: float = 0.0015):
+        """笛卡尔闭环: 把掌心开到 pose_fn 给的名义位姿上.
+
+        真机靠标定 + 伺服保证到位精度; 仿真里腕部 j5 (kp=10) 带着手部负载有
+        0.03~0.07rad 静差, 手基座能偏 1~2cm —— 手指要么悬在物体外 15mm
+        (画面: 隔空吸东西), 要么插进物体 10mm (画面: 穿模)。这里像放置段的
+        _align_pose 一样闭环: 名义位姿不动, 把实测误差补到指令上再走一遍。
+
+        关节容差给得松 (0.030): 位置伺服本来就到不了那么准, 卡关节误差只会
+        超时; 真正的到位精度由这里的笛卡尔闭环保证。
+        """
+        offset = np.zeros(3)
+        tp, tq = pose_fn()
+        for _ in range(rounds):
+            # 这一步只求"大致走到 + 停下来", 精度由下面的误差测量决定
+            yield MoveArm(lambda p=np.asarray(tp) + offset, q=tq: (p, q),
+                          tol=0.060, timeout=5, reach_tol=0.030, rtol=0.20, soft=True)
+            err = np.asarray(tp) - self.d.xpos[self.kin.hand]
+            if float(np.linalg.norm(err)) < tol:
+                break
+            offset = np.clip(offset + err, -0.030, 0.030)
+        log.info("align: 掌心残差 %.1fmm", float(np.linalg.norm(err)) * 1000)
+
+    def _pick_seq(self, obj: str, go_home: bool = True):
+        """平抓抓取序列, 与真机 catch_with_linker_hand_flat.py 的 direct_down 一致:
+
+          原地定腕 -> 张手 -> 平抓姿态到抓取点正上方 -> 垂直下降到抓取高度
+          -> 掌心闭环对准 -> 握拳 -> 触觉判定 -> 原姿态垂直抬起 -> 核对是否跟手。
+
+        全程掌面放平、不翻腕; 下降是垂直的 (direct_down), 不做水平滑入 ——
+        水平滑入时拇指会侧向扫过把物体推走 (真机 2026-09-11 的结论)。
+
+        go_home: 抓起后是否回 home。单独调 /manipulation/pick 时回 (任务结束
+                 手停在 home), 抓放连做时**不回** —— 真机抓起后是直接平移到
+                 放置点上方, 不会端着物体先跑回 home。
+        """
+        yield from self._pin_wrist(obj)
+        yield SetHand(HAND_OPEN, settle=0.3)
+        yield from self._cartesian_move(
+            lambda: self.kin.hand_for_object(self.object_pos(obj), lift=APPROACH_LIFT, obj=obj),
+            n=6, tol=0.050, timeout=8, reach_tol=0.022, rtol=0.15, soft=True)
+        yield from self._cartesian_move(
+            lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj),
+            n=3, tol=0.050, timeout=8, reach_tol=0.018, rtol=0.12, soft=True)
+        yield from self._align_hand(
+            lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj))
+        # 握拳: 物体就立在台面上 (真机也是这样 hand.close_fist()), 不冻结它 ——
+        # 手指被物体挡住会先把它推开几毫米再停住, 这跟真机一样; 冻住反而会让
+        # 指尖顶着不动的物体越陷越深 (实测 3~5mm 穿模)。
+        yield SetHand(HAND_CLOSED, settle=0.6)
+        yield CheckGrasp(obj)
+        self.held = obj                     # 提着东西走: 关节限速降到 ARM_VEL_CARRY
+        self._mark_lift_base(obj)
+        # 抬起是"沿当前姿态往上走", 姿态本来就对; rtol 放宽到 0.20rad ——
+        # 台面外侧接近工作空间边界时逆解会差 0.1rad, 卡默认的 0.10 会误判不可达
+        yield MoveArm(lambda: self.relative_pose(dz=APPROACH_LIFT),
+                      tol=0.050, timeout=12, reach_tol=0.040, rtol=0.20)
+        yield VerifyLift(obj)
+        rise, hand_rise = self.object_rise(obj), self.hand_rise()
+        if rise < max(0.010, hand_rise - 0.012):
+            # 没跟手 = 真没夹住。跟真机一样判失败, 不做任何"补救吸附"
+            yield self._fail(
+                f"抓取失败: 物体没跟上来 (手上升 {hand_rise*1000:.0f}mm, "
+                f"物体只上升 {rise*1000:.0f}mm, 掌腔偏差 "
+                f"{self.object_in_palm_distance(obj)*1000:.0f}mm)")
+            return
+        if go_home:
+            yield GoHome()
+        yield self._done(f"已抓起{OBJECTS[obj]['label_zh']}")
+
+    def _place_seq(self, obj: str, place: str):
+        """保持平抓姿态转移到放置点上方 -> 下降 -> 张手 -> 抬起 (真机同样
+        全程保持平抓, 避免翻转丢件)"""
+        yield from self._cartesian_move(
+            lambda: self.kin.hand_for_object(self.place_pos[place], lift=PLACE_LIFT, obj=obj),
+            n=5, tol=0.050, timeout=6, reach_tol=0.090)
+        # 下压段容差放宽: 落点精度由后面的闭环对位保证 (见 _align_pose),
+        # 手臂在台面外侧本就接近可达边界, 卡 2cm 会让整个放置判失败
+        yield from self._cartesian_move(
+            # 下压段关节容差放宽: 落点精度交给后面的闭环对位 (soft), 腕部 j5
+            # 只有 kp=10, 硬卡 0.014rad 会在贴着台面时卡住超时
+            lambda: self.kin.hand_for_object(self._place_target(place, obj), obj=obj),
+            n=3, tol=0.050, timeout=6, reach_tol=0.090)
+        for _ in range(8):
+            # 闭环对位是"锦上添花": 腕部 j5 只有 kp=10, 贴近关节限位时稳态残差
+            # 能到 0.04rad 拉不下来。此时落点通常已经很好, 差一点不该判任务失败
+            # rtol 放宽: 放置区在台面外侧, 逆解姿态误差会到 0.1rad, 卡默认的
+            # 0.10 会让"锦上添花"的对位步骤把整个任务判失败
+            yield MoveArm(lambda: self._align_pose(obj, place),
+                          tol=0.014, timeout=10, reach_tol=0.090, rtol=0.25, soft=True)
+        # 张手让物体自己落到台面上 (真机也是 hand.open_palm()): 手指是往外
+        # 转的, 只会松开、不会再把物体推走
+        yield SetHand(HAND_OPEN, settle=0.5)
+        yield Release(obj)
+        # 松手后**先抬起再回 home** (真机 place 段的最后一步:
+        # move_to_flat([place_x, place_y, place_z + place_raise_height]) 之后
+        # 才 move_to_home)。少了这一抬, 手是从贴台面的位置直接折回 home 的,
+        # 张开的拇指 (掌面下 6.5cm) 会把刚放下的物体扫倒 —— 实测圆柱被扫出
+        # 10cm 并滚倒。
+        yield MoveArm(
+            lambda: self.kin.hand_for_object(self._place_target(place, obj),
+                                             lift=PLACE_LIFT, obj=obj),
+            tol=0.050, timeout=8, reach_tol=0.090, rtol=0.25, soft=True)
+        yield GoHome()
+        yield self._done(f"已把{OBJECTS[obj]['label_zh']}放到{PLACES[place]['label_zh']}")
+
+    def _pick_and_place_seq(self, obj: str, place: str):
+        """抓取 → 放置 串成一个任务. 抓取阶段的终态由这里消费掉,
+        成功才继续放置, 失败则整个任务判失败."""
+        pick_result = None
+        for step in self._pick_seq(obj, go_home=False):
+            if isinstance(step, _Terminal):
+                pick_result = step
+                break
+            yield step
+        if pick_result is None or pick_result.state != "SUCCEEDED":
+            yield pick_result or self._fail("抓取阶段未返回结果")
+            return
+        yield from self._place_seq(obj, place)
+
+    def _place_target(self, place: str, obj: str | None = None) -> np.ndarray:
+        """放置目标 = 放置区中心的 x/y + 物体静置时的高度."""
+        t = self.place_pos[place].copy()
+        # 松手高度 = 静置高度 + PLACE_CLEARANCE: 闭环对位在 z 上收敛不到那么细
+        # (几毫米残差), 按静置高度释放会让物体底面落在台面**以下**, 被求解器
+        # 一步弹开。余量又不能大 —— 9cm 高的圆柱从 15mm 落下会倒, 倒了滚出 6cm,
+        # 所以取 6mm。
+        t[2] = (self.table_z + (self.object_half_height(obj) if obj else 0.030)
+                + PLACE_CLEARANCE)
+        return t
+
+    def _align_pose(self, obj: str, place: str, tol: float = 0.006):
+        """闭环对位: 按物体当前位置与放置目标的偏差平移手 (物体跟着走).
+
+        三个方向都要修。之前只修 x/y, 于是下压段 IK 允许的几厘米误差会把
+        手压得太低 —— 释放时物体中心还在台面以下, 被台面顶回正位后, 掌面
+        就陷进物体顶部 (实测 3mm 穿模)。修高度等于把物体放到正确高度再松手。
+        """
+        cur = self.object_pos(obj)
+        err = self._place_target(place, obj) - cur
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("align %s: err=%s", place, np.round(err * 1000).tolist())
+        # 单次修正限幅小一点、多修几次: 现在物体是**摩擦夹持**, 一次挪太多
+        # 会在手里滑动, 反而越修越偏
+        err = np.clip(err, -0.02, 0.02)
+        if float(np.linalg.norm(err)) < tol:
+            return self.relative_pose()
+        return self.relative_pose(dx=float(err[0]), dy=float(err[1]), dz=float(err[2]))
+
+    def relative_pose(self, dz: float = 0.0, dx: float = 0.0, dy: float = 0.0):
+        """当前手位姿在世界系平移 (dz 向上), 姿态不变.
+
+        提起/撤离用这个, 不要再用由物体反解的目标位姿 —— 抓取时接触即停
+        会让手停在离名义抓取位几厘米的地方, 再按名义式反解会得到一个需要
+        大幅横移的目标, 逆解残差反而把"提起"吃掉。
+        """
+        p = self.d.xpos[self.kin.hand] + np.array([dx, dy, dz])
+        return p, self.d.xquat[self.kin.hand].copy()
+
+    def _done(self, msg: str):
+        return _Terminal("SUCCEEDED", msg)
+
+    def _fail(self, msg: str):
+        return _Terminal("FAILED", msg)
+
+    # ── 物理循环回调 ─────────────────────────────────────────────────────────
+    def update(self, nsteps: int, dt: float) -> None:
+        """由 server.py 的物理循环每轮调用一次 (持锁, 已 step 完)."""
+        self.sim_time = float(self.d.time)
+        # 本轮逆解总预算 (见 Kinematics.ROUND_BUDGET_S): 一轮里可能连着推进
+        # 几十个航点, 每个都解一次逆解的话, 单次 0.1s 也能叠成 1.5s
+        self.kin.round_deadline = time.perf_counter() + min(
+            self.kin.ROUND_BUDGET_S,
+            self.kin.IK_BUDGET_RATIO * dt * max(nsteps, 1))
+        # 本轮的限速额度, 由本轮所有步骤共享 (见 slew_arm)
+        self._slew_budget = ARM_VEL * dt * max(nsteps, 1)
+        self._slew_budget_hand = HAND_VEL * dt * max(nsteps, 1)
+        if self._running is None or self._steps is None:
+            return
+        for _ in range(64):                    # 单轮内推进可瞬时完成的步骤
+            if self._step is None:
+                try:
+                    self._step = next(self._steps)
+                except StopIteration:
+                    self._finish("SUCCEEDED", "完成")
+                    return
+                if isinstance(self._step, _Terminal):
+                    self._finish(self._step.state, self._step.msg)
+                    return
+            try:
+                done = self._step.tick(self, dt, nsteps)
+            except MotionError as e:
+                log.warning("task motion failed: %s", e)
+                self.held = None
+                self._finish("FAILED", str(e))
+                return
+            except Exception as e:             # noqa: BLE001
+                log.exception("task step failed")
+                self.held = None
+                self._finish("FAILED", f"内部错误: {e}")
+                return
+            if not done:
+                return
+            self._step = None
+
+
+class _Terminal:
+    def __init__(self, state: str, msg: str) -> None:
+        self.state, self.msg = state, msg
