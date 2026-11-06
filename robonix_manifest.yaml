@@ -29,6 +29,7 @@ catalog:
   license: MulanPSL-2.0
   tags: [robot, deploy, simulation, mujoco, agilex, piper, linkerhand, dexterous-hand, manipulation]
   maintainers:
+    - Joker.Yun <2353493891@qq.com>
     - jokeryun <jokeryun@users.noreply.github.com>
 
 env:
