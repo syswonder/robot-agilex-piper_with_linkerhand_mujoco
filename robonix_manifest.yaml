@@ -39,7 +39,7 @@ env:
 
 system:
   atlas:
-    listen: 127.0.0.1:50051               # 服务发现 (本机)
+    listen: 0.0.0.0:50051                 # 服务发现 (允许本机 Robonix client 经机器人 IP 连接)
   executor:
     listen: 127.0.0.1:50061               # 执行引擎 (本机)
   pilot:
@@ -50,7 +50,7 @@ system:
       model: ${VLM_MODEL}
       api_format: openai
   liaison:
-    listen: 127.0.0.1:50081               # 交互网关 (本机)
+    listen: 0.0.0.0:50081                 # 交互网关 (允许本机 Robonix client 经机器人 IP 连接)
   soma:
     listen: 127.0.0.1:50091               # 身体模型服务 (本机)
     robot_yaml: ${ROBONIX_DEPLOY_DIR}/soma.yaml
@@ -67,7 +67,9 @@ primitive:
       pos_command_topic: /arm/pos_command
       sentinel_timeout_s: 90
 
-service: []
+service:
+  - name: client_gateway
+    path: ${ROBONIX_SOURCE_PATH}/services/client_gateway
 
 skill:
   - name: piper_linker                    # 必须和 soma.yaml exports[].provider_id 一致

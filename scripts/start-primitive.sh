@@ -15,7 +15,27 @@ PROVIDER="${RBNX_INSTANCE_NAME:-$DEFAULT_PROVIDER}"
 CT="${ROBONIX_SIM_CONTAINER:-robonix_ros_wyh}"
 IN_ROOT="${ROBONIX_SIM_IN_ROOT:-/workspace/mujoco}"
 
-docker ps --format '{{.Names}}' | grep -qx "$CT" || { echo "sim container $CT is not running" >&2; exit 1; }
+# 本机（无 Docker）回退：直接在宿主 ROS 2 环境中原生启动同一 primitive 模块。
+# 原容器路径保持下方不变；仅当本机没有可用的 docker 或容器时启用回退。
+if ! command -v docker >/dev/null 2>&1 || ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CT"; then
+  ROOT_HOST="$(cd "$(dirname "$0")/.." && pwd)"
+  ROBONIX_API_PY="$(rbnx path robonix-api 2>/dev/null || true)"
+  echo "[primitive] docker/container $CT unavailable; native fallback for $PROVIDER (ROOT_HOST=$ROOT_HOST)" >&2
+  set +u
+  source /opt/ros/humble/setup.bash
+  set -u
+  cd "$ROOT_HOST/$PKG"
+  export ROBONIX_ATLAS="${ROBONIX_ATLAS:-127.0.0.1:50051}"
+  export ROBONIX_ADVERTISE_HOST="127.0.0.1"
+  export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}"
+  export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-23}"
+  export RBNX_INSTANCE_NAME="$PROVIDER"
+  export RBNX_PACKAGE_ROOT="$ROOT_HOST/$PKG"
+  export SIM_PROVIDER_ID="$PROVIDER"
+  export PYTHONPATH="$ROBONIX_API_PY:$ROOT_HOST/$PKG/rbnx-build/codegen/proto_gen:$ROOT_HOST/$PKG/rbnx-build/codegen/robonix_mcp_types:$ROOT_HOST:$ROOT_HOST/$PKG:${PYTHONPATH:-}"
+  exec python3 -u -m "$MODULE" "mujoco-robonix-provider=$PROVIDER"
+fi
+
 exec docker exec \
   -w "$IN_ROOT/$PKG" \
   -e ROBONIX_ATLAS="${ROBONIX_ATLAS:-127.0.0.1:50051}" \

@@ -7,11 +7,21 @@ PKG_REL="${1:?package path required}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG="${RBNX_PACKAGE_ROOT:-$ROOT/$PKG_REL}"
 
-VENV="$ROOT/.venv"                          # 仓库根 .venv (已装 grpcio-tools)
+VENV="$ROOT/.venv"                          # 仓库根 .venv
 # rbnx 的 Python 桩代码生成用 PATH 里的 python3 (RBNX_CODEGEN_PYTHON 在部分版本
 # 不生效), 所以直接把带 grpcio-tools 的解释器放到 PATH 最前面.
-if [[ -x "$VENV/bin/python" ]]; then
-    export PATH="$VENV/bin:$PATH"
-    export RBNX_CODEGEN_PYTHON="$VENV/bin/python"
+# 本机（无 Docker）适配：.venv 只按 pyproject 装了运行依赖 (uv sync 不含 grpcio-tools)，
+# 不能无条件优先；像根目录 build.sh 一样挑选真正能 import grpc_tools 的解释器。
+CODEGEN_PY=""
+for py in "$VENV/bin/python" "$HOME/.robonix/codegen-venv/bin/python" "$HOME/miniconda3/bin/python3" "$(command -v python3 2>/dev/null || true)" /usr/bin/python3; do
+    [[ -n "$py" && -x "$py" ]] || continue
+    if "$py" -c 'import grpc_tools' >/dev/null 2>&1; then CODEGEN_PY="$py"; break; fi
+done
+if [[ -n "$CODEGEN_PY" ]]; then
+    export PATH="$(dirname "$CODEGEN_PY"):$PATH"
+    export RBNX_CODEGEN_PYTHON="$CODEGEN_PY"
+    echo "[build] codegen python: $CODEGEN_PY"
+else
+    echo "[build] WARNING: no python3 with grpcio-tools found" >&2
 fi
 rbnx codegen -p "$PKG" --mcp
