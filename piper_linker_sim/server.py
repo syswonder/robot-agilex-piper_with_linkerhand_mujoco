@@ -95,7 +95,9 @@ def reset_sim() -> None:
         data.ctrl[:] = 0.0
         data.ctrl[: len(key.ctrl)] = key.ctrl
         if manipulator is not None:
-            manipulator.reset_task_state()
+            # /sim reset 是新任务起点: 连历史任务一起清掉, 不把上一轮终态
+            # 当作复位后的当前状态返回给 /state 与 skill。
+            manipulator.reset_task_state(clear_history=True)
         mujoco.mj_forward(model, data)
 
 

@@ -37,17 +37,28 @@ class BridgeClient:
         self.url = url
         self.thread: threading.Thread | None = None
 
-        # qpos 顺序的全部关节名 (6 臂 + 11 手, 含联动)
+        # JointState 只发布机器人自身的铰接/滑动关节 (6 臂 + 11 手, 含联动)。
+        # 任务物体是 free joint: 它们没有 qpos/qvel 的一一对应关系, 也绝不是
+        # 关节角。以前把 mjOBJ_JOINT 全部塞进 names, 再附上完整 qpos/qvel,
+        # 导致三个物体的自由位姿被当成 task_*_free 关节显示成角度。
+        self.joint_ids = [
+            j for j in range(model.njnt)
+            if int(model.jnt_type[j]) != int(mujoco.mjtJoint.mjJNT_FREE)
+        ]
         self.joint_names = [
             mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
-            for j in range(model.njnt)
+            for j in self.joint_ids
         ]
+        # 每个名字必须配自己的 qpos/qvel 地址, 不能按关节 id 或数组前缀猜。
+        self.joint_qpos_adr = [int(model.jnt_qposadr[j]) for j in self.joint_ids]
+        self.joint_dof_adr = [int(model.jnt_dofadr[j]) for j in self.joint_ids]
         # 驱动关节名 → ctrl 下标 (12 个 position 执行器)
         self.ctrl_of: dict[str, int] = {}
         for a in range(model.nu):
             jid = int(model.actuator_trnid[a][0])
-            self.ctrl_of[self.joint_names[jid] if jid < len(self.joint_names)
-                         else mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)] = a
+            name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+            if name is not None:
+                self.ctrl_of[name] = a
         self.eef_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "rh_hand_base_link")
 
     # ── 状态帧 ────────────────────────────────────────────────────────────────
@@ -65,8 +76,8 @@ class BridgeClient:
                     },
                     "arm": {
                         "names": list(self.joint_names),
-                        "positions": [float(q) for q in self.data.qpos],
-                        "velocities": [float(v) for v in self.data.qvel],
+                        "positions": [float(self.data.qpos[i]) for i in self.joint_qpos_adr],
+                        "velocities": [float(self.data.qvel[i]) for i in self.joint_dof_adr],
                         "endPose": {
                             "position": [float(x) for x in self.data.xpos[self.eef_bid]],
                             "quaternion": [float(q) for q in self.data.xquat[self.eef_bid]],

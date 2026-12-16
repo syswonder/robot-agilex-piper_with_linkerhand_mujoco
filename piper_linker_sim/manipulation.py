@@ -83,7 +83,7 @@ GRASP_CONTACT_MIN = 3
 GRASP_FORCE_MIN = 0.3      # N (手-物接触法向力合计)
 
 ARM_VEL = 1.2         # 关节指令限速 (rad/s, 仿真时间)
-ARM_VEL_CARRY = 0.30   # 手上夹着东西时限速 (实测再快会在指间打滑)
+ARM_VEL_CARRY = 0.14   # 手上夹着东西时限速 (实测 0.30 在回 home 时仍可能滑脱, 降速留余量)
 HAND_VEL = 2.0
 
 # 物体: 键为仿真名, 别名供 VLM 用中文/简称指代
@@ -587,7 +587,9 @@ class GoHome(_Step):
     零点几到几毫米的穿模。收尾动作失败不算任务失败。
     """
 
-    def __init__(self, timeout: float = 15.0):
+    def __init__(self, timeout: float = 30.0):
+        # 带物回程限速 0.14rad/s, 大角度回位可能超过15s; 旧超时会在手还没
+        # 到 home、仍在运动时提前结束任务, 后续是否滑脱也未核验。
         super().__init__(timeout)
 
     def tick(self, ctl, dt, nsteps):
@@ -716,6 +718,7 @@ class Manipulator:
         # 释放瞬间被求解器弹开 (圆柱 5cm 高, 按固定高度放会插进台面 1cm)
         table_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "work_table")
         table_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "table_top")
+        self.table_geom = table_gid
         self.table_z = float(model.body_pos[table_bid][2] + model.geom_size[table_gid][2])
 
 
@@ -758,6 +761,24 @@ class Manipulator:
                 total += abs(float(buf[0]))
         return total
 
+    def object_on_table(self, obj: str) -> bool:
+        """是否真的由台面支撑, 而不是仅凭 z 小于某个大阈值猜测.
+
+        任务物体只在底面与 table_top 有活动接触时才算在桌上。被手夹着或
+        卡在指间悬空时 z 仍可能小于 0.30m, 旧判据会把它们误报为 on_table。
+        """
+        g = self.obj_geom[obj]
+        for i in range(self.d.ncon):
+            c = self.d.contact[i]
+            if (c.geom1 == g and c.geom2 == self.table_geom) or \
+               (c.geom2 == g and c.geom1 == self.table_geom):
+                return True
+        # 刚 reset 完只调了 mj_forward 时, 圆柱恰好与台面相切可能还没有
+        # 生成接触点 (第一步物理后才有)。用静置高度作无接触时的几何兜底;
+        # 离台面超过 3mm 的悬空物不会命中。
+        z = float(self.d.xpos[self.obj_body[obj]][2])
+        return z - self.object_half_height(obj) <= self.table_z + 0.003
+
     def object_rise(self, obj: str) -> float:
         return float(self.d.xpos[self.obj_body[obj]][2] - self._lift_base.get(obj, 0.0))
 
@@ -785,7 +806,7 @@ class Manipulator:
                 "position": [round(float(v), 4) for v in self.d.xpos[bid]],
                 "quaternion": [round(float(v), 4) for v in self.d.xquat[bid]],
                 "size_m": size,
-                "on_table": bool(self.d.xpos[bid][2] < 0.30),
+                "on_table": self.object_on_table(name),
                 "grasped": self.held == name,
                 "geom_type": "box" if gtype == int(mujoco.mjtGeom.mjGEOM_BOX) else
                              "cylinder" if gtype == int(mujoco.mjtGeom.mjGEOM_CYLINDER) else "other",
@@ -910,20 +931,43 @@ class Manipulator:
         return {"known": True, "state": t["state"], "detail": t["detail"], "run_id": rid}
 
     def cancel(self) -> dict:
-        if self._running:
-            self.tasks[self._running].update(state="CANCELED", detail="已取消")
-            self.held = None
-            self._running, self._steps, self._step = None, None, None
-        return {"ok": True}
+        """立即中止当前任务并进入安全保持姿态.
 
-    def reset_task_state(self) -> None:
-        """仿真复位时调用: 清空任务与手上的物体."""
+        取消不是只丢掉 Python 生成器: 位置执行器会一直追最后下发的目标,
+        所以还必须释放手指的闭合指令, 让被夹住的物体落回台面; 手臂不再
+        下发新的轨迹点, 保持在当前指令姿态。任务状态明确返回给 skill。
+        """
+        rid = self._running
+        if rid is None:
+            return {"ok": True}
+        self.tasks[rid].update(state="CANCELED", detail="已取消")
+        # 停止生成器, 不再推进任何臂/手轨迹; 手掌主动张开释放夹持物。
+        self.held = None
+        self.d.ctrl[ARM_DOF:12] = HAND_OPEN
+        self._slew_budget = 0.0
+        self._slew_budget_hand = 0.0
+        self.arm_bias = np.zeros(ARM_DOF)
+        self._running, self._steps, self._step = None, None, None
+        return {"ok": True, "state": "CANCELED", "run_id": rid}
+
+    def reset_task_state(self, clear_history: bool = True) -> None:
+        """清空当前运行态; 仿真复位时同时清空历史.
+
+        以前只把 RUNNING 改成 CANCELED, 其余任务保留, 因此 /state 和
+        task_status() 在复位后仍把上一轮的 FAILED/CANCELED 当成当前状态。
+        复位是一次全新的开始, 不应带任何旧任务状态。
+        """
         self.held = None
         self.arm_bias = np.zeros(ARM_DOF)
         self._running, self._steps, self._step = None, None, None
-        for rid in self._order:
-            if self.tasks[rid]["state"] == "RUNNING":
-                self.tasks[rid].update(state="CANCELED", detail="仿真已复位")
+        self._lift_base = {}
+        if clear_history:
+            self.tasks.clear()
+            self._order.clear()
+        else:
+            for rid in self._order:
+                if self.tasks[rid]["state"] == "RUNNING":
+                    self.tasks[rid].update(state="CANCELED", detail="仿真已复位")
         self.kin._last_q = None
 
     def _finish(self, state: str, detail: str) -> None:
@@ -969,28 +1013,34 @@ class Manipulator:
         yield MoveArm(lambda q=tq: (self.d.xpos[self.kin.hand].copy(), q),
                       tol=0.050, timeout=10, reach_tol=0.030, rtol=0.30, soft=True)
 
-    def _align_hand(self, pose_fn, rounds: int = 5, tol: float = 0.0015):
-        """笛卡尔闭环: 把掌心开到 pose_fn 给的名义位姿上.
+    def _align_hand(self, pose_fn, rounds: int = 10, tol: float = 0.003,
+                    joint_tol: float = 0.020, max_offset: float = 0.075,
+                    max_residual: float = 0.008):
+        """笛卡尔闭环: 把掌心的 XYZ 开到 pose_fn 给的名义抓取位.
 
-        真机靠标定 + 伺服保证到位精度; 仿真里腕部 j5 (kp=10) 带着手部负载有
-        0.03~0.07rad 静差, 手基座能偏 1~2cm —— 手指要么悬在物体外 15mm
-        (画面: 隔空吸东西), 要么插进物体 10mm (画面: 穿模)。这里像放置段的
-        _align_pose 一样闭环: 名义位姿不动, 把实测误差补到指令上再走一遍。
-
-        关节容差给得松 (0.030): 位置伺服本来就到不了那么准, 卡关节误差只会
-        超时; 真正的到位精度由这里的笛卡尔闭环保证。
+        腕部 j5(kp=10) 带手负载时存在静差; 这里每轮把实测位置误差补到 IK
+        目标上再走一遍。内环关节容差 0.020rad, 外环最多 10 轮; 仍未收敛就
+        停止抓取, 不带着大误差下降。真正的姿态安全门在 _pick_seq 合指之前:
+        用掌腔几何偏差检查, 偏离过大就拒绝合指, 避免四指把物体推走。
         """
         offset = np.zeros(3)
         tp, tq = pose_fn()
+        tp = np.asarray(tp)
+        err = tp - self.d.xpos[self.kin.hand]
         for _ in range(rounds):
-            # 这一步只求"大致走到 + 停下来", 精度由下面的误差测量决定
-            yield MoveArm(lambda p=np.asarray(tp) + offset, q=tq: (p, q),
-                          tol=0.060, timeout=5, reach_tol=0.030, rtol=0.20, soft=True)
-            err = np.asarray(tp) - self.d.xpos[self.kin.hand]
+            yield MoveArm(lambda p=tp + offset, q=tq: (p, q),
+                          tol=joint_tol, timeout=6, reach_tol=0.022, rtol=0.16,
+                          soft=True)
+            err = tp - self.d.xpos[self.kin.hand]
             if float(np.linalg.norm(err)) < tol:
                 break
-            offset = np.clip(offset + err, -0.030, 0.030)
-        log.info("align: 掌心残差 %.1fmm", float(np.linalg.norm(err)) * 1000)
+            offset = np.clip(offset + err, -max_offset, max_offset)
+        residual = float(np.linalg.norm(err))
+        log.info("align: 掌心位置残差 %.1fmm", residual * 1000)
+        if residual > max_residual:
+            raise MotionError(
+                f"掌心闭环对位未收敛 (位置残余 {residual*1000:.1f}mm > "
+                f"{max_residual*1000:.0f}mm), 为避免撞倒物体已停止抓取")
 
     def _pick_seq(self, obj: str, go_home: bool = True):
         """平抓抓取序列, 与真机 catch_with_linker_hand_flat.py 的 direct_down 一致:
@@ -1010,11 +1060,27 @@ class Manipulator:
         yield from self._cartesian_move(
             lambda: self.kin.hand_for_object(self.object_pos(obj), lift=APPROACH_LIFT, obj=obj),
             n=6, tol=0.050, timeout=8, reach_tol=0.022, rtol=0.15, soft=True)
+        # 先在物体上方把张开的掌心闭环对准 XY 和高度, 再下降。此前只有降到
+        # 底后才对位: 若 6 段接近路径在末端偏了 1cm, 手掌会在下降途中直接
+        # 碰到物体并把它推倒, 后面再对准已经来不及。
+        yield from self._align_hand(
+            lambda: self.kin.hand_for_object(self.object_pos(obj), lift=APPROACH_LIFT, obj=obj),
+            max_residual=0.014)
         yield from self._cartesian_move(
             lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj),
-            n=3, tol=0.050, timeout=8, reach_tol=0.018, rtol=0.12, soft=True)
+            n=8, tol=0.035, timeout=8, reach_tol=0.018, rtol=0.12, soft=True)
         yield from self._align_hand(
             lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj))
+        # 位置到位不等于掌腔对准: 腕部姿态静差会让掌面倾斜, 中心只差几毫米时
+        # 腔体几何偏差仍可能到 2~3cm; 此时合拢四指会不对称地推走甚至拖倒物体
+        # (压力测试红方块被向 -x 拖 72mm 并倒下)。合指前按真实手基座位姿检查,
+        # 偏差过大就拒绝合指, 保留物体原位并如实报失败。
+        palm_error = self.object_in_palm_distance(obj)
+        if palm_error > 0.020:
+            yield self._fail(
+                f"抓取失败: 合指前掌腔对位偏差 {palm_error*1000:.0f}mm > 20mm, "
+                "为避免推走物体未合指")
+            return
         # 握拳: 物体就立在台面上 (真机也是这样 hand.close_fist()), 不冻结它 ——
         # 手指被物体挡住会先把它推开几毫米再停住, 这跟真机一样; 冻住反而会让
         # 指尖顶着不动的物体越陷越深 (实测 3~5mm 穿模)。
@@ -1037,21 +1103,37 @@ class Manipulator:
             return
         if go_home:
             yield GoHome()
+            # 抬起瞬间还夹着不等于能一路端回 home: 回程中可能从指间滑脱,
+            # 物体落回台面而 held 仍记着它, 旧逻辑会误报 SUCCEEDED。收尾后
+            # 再按触觉/掌腔几何复核一次, 滑落必须如实判失败。
+            contacts = self.object_hand_contacts(obj)
+            force = self.object_hand_force(obj)
+            dist = self.object_in_palm_distance(obj)
+            if (contacts < GRASP_CONTACT_MIN or force < GRASP_FORCE_MIN
+                    or dist > 0.055):  # 与 CheckGrasp 默认掌腔容差一致
+                yield self._fail(
+                    f"抓取失败: 回 home 途中物体滑落 (手-物接触 {contacts} 点, "
+                    f"法向力 {force:.2f}N, 掌腔偏差 {dist*1000:.0f}mm)")
+                return
+            log.info("搬运复核(回 home): 接触 %d 点, 法向力 %.2fN, 掌腔偏差 %.1fmm",
+                     contacts, force, dist * 1000)
         yield self._done(f"已抓起{OBJECTS[obj]['label_zh']}")
 
     def _place_seq(self, obj: str, place: str):
         """保持平抓姿态转移到放置点上方 -> 下降 -> 张手 -> 抬起 (真机同样
         全程保持平抓, 避免翻转丢件)"""
+        # 带物时关节限速只有 0.14rad/s, 去左侧/中间比右侧要跨更大的关节角;
+        # 旧 timeout=6 会在第一段航点只走了一小半时误判"运动超时"并丢任务。
         yield from self._cartesian_move(
             lambda: self.kin.hand_for_object(self.place_pos[place], lift=PLACE_LIFT, obj=obj),
-            n=5, tol=0.050, timeout=6, reach_tol=0.090)
+            n=5, tol=0.050, timeout=25, reach_tol=0.090)
         # 下压段容差放宽: 落点精度由后面的闭环对位保证 (见 _align_pose),
         # 手臂在台面外侧本就接近可达边界, 卡 2cm 会让整个放置判失败
         yield from self._cartesian_move(
             # 下压段关节容差放宽: 落点精度交给后面的闭环对位 (soft), 腕部 j5
             # 只有 kp=10, 硬卡 0.014rad 会在贴着台面时卡住超时
             lambda: self.kin.hand_for_object(self._place_target(place, obj), obj=obj),
-            n=3, tol=0.050, timeout=6, reach_tol=0.090)
+            n=3, tol=0.050, timeout=20, reach_tol=0.090)
         for _ in range(8):
             # 闭环对位是"锦上添花": 腕部 j5 只有 kp=10, 贴近关节限位时稳态残差
             # 能到 0.04rad 拉不下来。此时落点通常已经很好, 差一点不该判任务失败
@@ -1073,6 +1155,23 @@ class Manipulator:
                                              lift=PLACE_LIFT, obj=obj),
             tol=0.050, timeout=8, reach_tol=0.090, rtol=0.25, soft=True)
         yield GoHome()
+        # 真实验收: 松手/抬离/收臂后物体必须确实由台面支撑, 且落在指定
+        # 放置区附近、高度回到静置高度。以前只要流程走完就报成功, 物体
+        # 若中途滑落或被指尖带倒仍然显示"已放到右侧"。
+        pos = self.object_pos(obj)
+        xy_err = float(np.linalg.norm(pos[:2] - self.place_pos[place][:2]))
+        rest_z = self.table_z + self.object_half_height(obj)
+        z_err = abs(float(pos[2]) - rest_z)
+        on_table = self.object_on_table(obj)
+        if not on_table or xy_err > 0.030 or z_err > 0.025:
+            yield self._fail(
+                f"放置失败: 物体未稳定落在{PLACES[place]['label_zh']}放置区 "
+                f"(台面支撑={on_table}, XY 偏差 {xy_err*1000:.0f}mm, "
+                f"高度偏差 {z_err*1000:.0f}mm, 位置 "
+                f"x={pos[0]:.3f} y={pos[1]:.3f} z={pos[2]:.3f})")
+            return
+        log.info("放置复核(%s): 台面支撑=%s, XY 偏差 %.1fmm, 高度偏差 %.1fmm",
+                 place, on_table, xy_err * 1000, z_err * 1000)
         yield self._done(f"已把{OBJECTS[obj]['label_zh']}放到{PLACES[place]['label_zh']}")
 
     def _pick_and_place_seq(self, obj: str, place: str):
@@ -1149,16 +1248,20 @@ class Manipulator:
         if self._running is None or self._steps is None:
             return
         for _ in range(64):                    # 单轮内推进可瞬时完成的步骤
-            if self._step is None:
-                try:
-                    self._step = next(self._steps)
-                except StopIteration:
-                    self._finish("SUCCEEDED", "完成")
-                    return
-                if isinstance(self._step, _Terminal):
-                    self._finish(self._step.state, self._step.msg)
-                    return
+            # next(generator) 不仅取出下一个 Step, 也会继续执行 yield 之间的
+            # 生成器代码 (yield from 的编排逻辑/闭环收敛检查), 那里同样可能
+            # 抛出 MotionError。必须和 tick 一样在任务状态机内捕获, 否则会
+            # 穿过 sim_loop 让整个仿真进程退出, 任务永远停在 RUNNING。
             try:
+                if self._step is None:
+                    try:
+                        self._step = next(self._steps)
+                    except StopIteration:
+                        self._finish("SUCCEEDED", "完成")
+                        return
+                    if isinstance(self._step, _Terminal):
+                        self._finish(self._step.state, self._step.msg)
+                        return
                 done = self._step.tick(self, dt, nsteps)
             except MotionError as e:
                 log.warning("task motion failed: %s", e)
