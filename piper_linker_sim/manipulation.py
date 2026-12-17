@@ -318,6 +318,14 @@ class Kinematics:
                                   + self.LIMIT_TO_M * penalty)
                     if score < best_score:
                         best_q, best_e, best_score = q, e, score
+                # 前 22 个初值是旧版一秒预算内通常能覆盖的集合, 先只算这一组。
+                # 若这一组已得到可用解就停 (保持原来的快速路径); 若明显没解好,
+                # 继续并行评估表内其余初值, 而不是把半成品误报成"不可达"
+                # (实时回归曾出现位置误差 26mm/姿态 0.13rad 的假不可达)。
+                if (start + _IK_POOL._processes >= 22 and best_e is not None
+                        and np.linalg.norm(best_e[:3]) <= 0.010
+                        and np.linalg.norm(best_e[3:]) <= 0.05):
+                    break
         except Exception as exc:           # noqa: BLE001
             log.warning("IK 进程池调用失败, 回退串行: %s", exc)
             try:
@@ -369,9 +377,9 @@ class Kinematics:
         if seeds is None:
             seeds = self.default_seeds()
         if _IK_POOL is not None and seed_start == 0 and len(seeds) > 0:
-            # 原版 1s 预算下实际刚好扫到约前22个初值。并行使这部分
-            # 在约0.15s 内同时算完, 不重解后面21个不会在预算内试到的初值。
-            parallel = self._solve_with_pool(tp, tq, wrot, iters, seeds[:22])
+            # 原版 1s 预算下实际通常扫到约前22个初值。并行使这部分在约0.15s
+            # 内算完; 只有这组仍明显没解好时才继续评估余下初值作为可靠回退。
+            parallel = self._solve_with_pool(tp, tq, wrot, iters, seeds)
             if parallel is not None:
                 return parallel
         best_q, best_e, best_score = None, None, float("inf")
