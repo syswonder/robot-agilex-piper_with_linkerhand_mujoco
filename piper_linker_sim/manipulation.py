@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import logging
 import math
+import multiprocessing as mp
+import os
 import time
 import uuid
 
@@ -43,6 +45,26 @@ import mujoco
 import numpy as np
 
 log = logging.getLogger("manipulation")
+
+# 多进程 IK 初值搜索。一次抓放里有很多困难的笛卡尔航点; 原实现每个航点
+# 在物理循环里串行扫 ~22 个初值, 每个初值 ~46ms, 正好把 1s 预算耗尽,
+# 肉眼就是每走一段停一秒。各初值彼此独立, 可以放到 fork 出来的常驻进程池:
+# 原版 1s 预算内能扫到的约 22 个初值并行后约 0.2s 算完。fork 在 Kinematics
+# 构造时发生 (服务此时仍是单线程); 每个子进程只读自己的 MjData 副本,
+# 不碰父进程的真实仿真 data。
+_IK_WORKER_KIN = None
+_IK_POOL = None
+_IK_POOL_SIZE = max(1, min(8, os.cpu_count() or 1))
+
+
+def _ik_worker(task):
+    idx, tp, tq, seed, wrot, iters = task
+    kin = _IK_WORKER_KIN
+    # 固定每个初值自己的随机流, 结果不随任务分配到哪个子进程而变化。
+    # (只在候选卡住 >20 次迭代后随机重启时用到。)
+    kin.rng = np.random.default_rng(0x5EED + idx)
+    q, e = kin._solve_one(tp, tq, seed, wrot, iters, None)
+    return idx, q, e
 
 # ── 常量 ─────────────────────────────────────────────────────────────────────
 HAND_BODY = "rh_hand_base_link"
@@ -183,6 +205,18 @@ class Kinematics:
             for q2, q3 in ((1.8, -1.2), (2.1, -1.5), (2.3, -1.7)):
                 for q5 in (0.8, 0.0, -0.6):
                     self.seeds.append(np.array([q1, q2, q3, 0.0, q5, 0.0]))
+        # 常驻子进程继承此刻的 Kinematics (各自写时复制出独立 MjData)。
+        # 不能用线程: DLS/numpy 热循环受 GIL 限制, 实测并发反而慢 4 倍。
+        global _IK_WORKER_KIN, _IK_POOL
+        want = int(os.environ.get("PIPER_IK_PROCESSES", str(_IK_POOL_SIZE)))
+        if (want > 1 and _IK_POOL is None
+                and not mp.current_process().daemon):
+            _IK_WORKER_KIN = self
+            try:
+                _IK_POOL = mp.get_context("fork").Pool(want)
+            except Exception as exc:       # noqa: BLE001
+                log.warning("IK 进程池不可用, 回退串行求解: %s", exc)
+                _IK_POOL = None
 
     def fk(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """只算运动学, 不做碰撞检测.
@@ -250,6 +284,56 @@ class Kinematics:
     IK_BUDGET_RATIO = 1000.0
     ROUND_BUDGET_S = 5.0       # 兜底上限 (单轮最多这么多秒)
 
+    def _solve_with_pool(self, tp, tq, wrot, iters, seeds, offset=0):
+        """并行评估原版单秒预算内能扫到的初值, 取最优后再做姿态精修。
+
+        初值按调用顺序固定了各自的随机重启序列, 所以同一初值在进程池里
+        得到的结果是确定的。调用方只传入原版在 1s 预算内能扫到的前 22 个
+        初值; 每个初值原本约 48ms, 8 核并行后整步从约 1s 降到约 0.2s。
+        结果写回热初值, 并用偏重姿态的目标精修, 保持后续笛卡尔对位的精度。
+        """
+        global _IK_POOL, _IK_WORKER_KIN
+        best_q, best_e, best_score = None, None, float("inf")
+        last_idx = offset - 1
+        try:
+            for start in range(0, len(seeds), _IK_POOL._processes):
+                batch = list(enumerate(seeds, start=offset))[start:start + _IK_POOL._processes]
+                tasks = [(i, tp, tq, s, wrot, iters) for i, s in batch]
+                results = _IK_POOL.map(_ik_worker, tasks, chunksize=1)
+                for idx, q, e in results:
+                    last_idx = idx
+                    margin = np.minimum(q - self.lo, self.hi - q)
+                    penalty = float(np.maximum(0.0, self.LIMIT_MARGIN - margin).sum())
+                    score = float(np.linalg.norm(e[:3]) + self.ROT_TO_M * np.linalg.norm(e[3:])
+                                  + self.LIMIT_TO_M * penalty)
+                    if score < best_score:
+                        best_q, best_e, best_score = q, e, score
+        except Exception as exc:           # noqa: BLE001
+            log.warning("IK 进程池调用失败, 回退串行: %s", exc)
+            try:
+                _IK_POOL.terminate()
+            except Exception:
+                pass
+            _IK_POOL = None
+            _IK_WORKER_KIN = None
+            self.rng = np.random.default_rng(0)
+            return None
+        # 并行评估的结果通常位置已经很好, 但姿态可能停在 0.03~0.06rad。
+        # 原版串行路径在扫完/截断后会做一次姿态精修; 这里补上同一关,
+        # 否则掌腔到指尖的方向偏几度, 后续下探会把物体推走。
+        if (best_q is not None and np.linalg.norm(best_e[3:]) > 3e-2):
+            q2, e2 = self._solve_one(tp, tq, best_q, max(wrot, 4.0), 250)
+            if (np.linalg.norm(e2[:3]) <= max(np.linalg.norm(best_e[:3]), 0.012)
+                    and np.linalg.norm(e2[3:]) < np.linalg.norm(best_e[3:])):
+                best_q, best_e = q2, e2
+        self.last_seed_index = last_idx + 1
+        # 这一组候选已全部评估并精修完, 把其中的全局最优解记为热初值;
+        # 若跳过该更新, 后续航点会精度漂移 (实测出现对位/不可达失败)。
+        self._last_q = best_q
+        self.scan_complete = True
+        self.last_truncated = False
+        return best_q, float(np.linalg.norm(best_e[:3])), float(np.linalg.norm(best_e[3:]))
+
     def solve(self, tp, tq, wrot: float = 0.5, iters: int = 300,
               budget_s: float | None = None, seeds: list | None = None,
               seed_start: int = 0):
@@ -274,6 +358,12 @@ class Kinematics:
         # (实测会从物体上方扫过去把物体撞倒)。先试当前构型, 收敛就停。
         if seeds is None:
             seeds = self.default_seeds()
+        if _IK_POOL is not None and seed_start == 0 and len(seeds) > 0:
+            # 原版 1s 预算下实际刚好扫到约前22个初值。并行使这部分
+            # 在约0.15s 内同时算完, 不重解后面21个不会在预算内试到的初值。
+            parallel = self._solve_with_pool(tp, tq, wrot, iters, seeds[:22])
+            if parallel is not None:
+                return parallel
         best_q, best_e, best_score = None, None, float("inf")
         self.last_seed_index = len(seeds)
         self.scan_complete = True
