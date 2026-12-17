@@ -46,6 +46,16 @@ import numpy as np
 
 log = logging.getLogger("manipulation")
 
+# 诊断开关: 仅在显式设置 PIPER_DEBUG_LOG 时把技能内部的对位日志落盘。
+_debug_log_path = os.environ.get("PIPER_DEBUG_LOG")
+if _debug_log_path:
+    _debug_handler = logging.FileHandler(_debug_log_path, encoding="utf-8")
+    _debug_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    _debug_handler.setLevel(logging.DEBUG)
+    log.addHandler(_debug_handler)
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
+
 # 多进程 IK 初值搜索。一次抓放里有很多困难的笛卡尔航点; 原实现每个航点
 # 在物理循环里串行扫 ~22 个初值, 每个初值 ~46ms, 正好把 1s 预算耗尽,
 # 肉眼就是每走一段停一秒。各初值彼此独立, 可以放到 fork 出来的常驻进程池:
@@ -1103,7 +1113,7 @@ class Manipulator:
         yield MoveArm(lambda q=tq: (self.d.xpos[self.kin.hand].copy(), q),
                       tol=0.050, timeout=10, reach_tol=0.030, rtol=0.30, soft=True)
 
-    def _align_hand(self, pose_fn, rounds: int = 10, tol: float = 0.003,
+    def _align_hand(self, pose_fn, rounds: int = 10, tol: float = 0.005,
                     joint_tol: float = 0.020, max_offset: float = 0.075,
                     max_residual: float = 0.008):
         """笛卡尔闭环: 把掌心的 XYZ 开到 pose_fn 给的名义抓取位.
@@ -1117,14 +1127,21 @@ class Manipulator:
         tp, tq = pose_fn()
         tp = np.asarray(tp)
         err = tp - self.d.xpos[self.kin.hand]
-        for _ in range(rounds):
+        for _round in range(rounds):
             yield MoveArm(lambda p=tp + offset, q=tq: (p, q),
                           tol=joint_tol, timeout=6, reach_tol=0.022, rtol=0.16,
                           soft=True)
             err = tp - self.d.xpos[self.kin.hand]
+            log.debug("align-hand round=%d residual=%.1fmm offset=%s err=%s",
+                      _round + 1, float(np.linalg.norm(err)) * 1000,
+                      np.round(offset * 1000, 1).tolist(),
+                      np.round(err * 1000, 1).tolist())
             if float(np.linalg.norm(err)) < tol:
                 break
-            offset = np.clip(offset + err, -max_offset, max_offset)
+            # 阻尼反馈: MoveArm 对目标微移的实际响应会放大 (实测约 2.2 倍),
+            # 直接用整步 err 会正反馈振荡 (13.8→17.7→3.4→17.4mm)。半增益约
+            # 抵消伺服/关节容差带来的过冲, 又不至于小到被静摩擦吞掉。
+            offset = np.clip(offset + 0.5 * err, -max_offset, max_offset)
         residual = float(np.linalg.norm(err))
         log.info("align: 掌心位置残差 %.1fmm", residual * 1000)
         if residual > max_residual:
@@ -1208,6 +1225,7 @@ class Manipulator:
             force = self.object_hand_force(obj)
             dist = self.object_in_palm_distance(obj)
             if (contacts < GRASP_CONTACT_MIN or force < GRASP_FORCE_MIN
+                    or self.object_on_table(obj)
                     or dist > 0.055):  # 与 CheckGrasp 默认掌腔容差一致
                 yield self._fail(
                     f"抓取失败: 回 home 途中物体滑落 (手-物接触 {contacts} 点, "
