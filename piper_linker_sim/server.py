@@ -884,7 +884,8 @@ init();
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTML
+    # 默认为 WebGL 三维实时视图；旧 MJPEG 仪表盘保留在 /legacy。
+    return web_viewer.index_html()
 
 
 def run_native_viewer(port: int) -> None:
@@ -929,6 +930,11 @@ def run_native_viewer(port: int) -> None:
                     viewer.cam.lookat[:] = (viewer.cam.lookat * 0.85
                                             + data.xpos[hand_bid] * 0.15)
             viewer.sync()
+
+
+# 浏览器 WebGL 前端: 同一个 model/data 的实时几何位姿，/legacy 保留 MJPEG 页面。
+import web_viewer
+web_viewer.install(app, globals(), ROOT)
 
 
 if __name__ == "__main__":

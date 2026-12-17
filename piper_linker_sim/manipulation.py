@@ -887,7 +887,7 @@ class Manipulator:
                 ", ".join(f"{m['label_zh']}({n})" for n, m in OBJECTS.items())
         if self._running:
             return False, "", f"已有任务在执行中 (run_id={self._running}), 请等它结束"
-        return self._submit(self._pick_seq(obj), f"抓取{OBJECTS[obj]['label_zh']}")
+        return self._submit(self._pick_seq(obj, go_home=True), f"抓取{OBJECTS[obj]['label_zh']}")
 
     def start_place(self, location: str) -> tuple[bool, str, str]:
         if self.held is None:
@@ -1051,9 +1051,11 @@ class Manipulator:
         全程掌面放平、不翻腕; 下降是垂直的 (direct_down), 不做水平滑入 ——
         水平滑入时拇指会侧向扫过把物体推走 (真机 2026-09-11 的结论)。
 
-        go_home: 抓起后是否回 home。单独调 /manipulation/pick 时回 (任务结束
-                 手停在 home), 抓放连做时**不回** —— 真机抓起后是直接平移到
-                 放置点上方, 不会端着物体先跑回 home。
+        go_home: 抓起后是否先高抬再回 home。单独 pick 与分步 pick+place
+                 都回 home 并保持夹持；直接带着物体从抓取高度收臂曾扫倒
+                 旁边的绿色长方体，所以回 home 前额外垂直抬高 8.5cm 留出
+                 垂直净空。此前"不回 home、停在原地等 place"的尝试会让
+                 夹持在下降/平移中滑脱（2026-12-17 隔离实测），已弃用。
         """
         yield from self._pin_wrist(obj)
         yield SetHand(HAND_OPEN, settle=0.3)
@@ -1102,6 +1104,12 @@ class Manipulator:
                 f"{self.object_in_palm_distance(obj)*1000:.0f}mm)")
             return
         if go_home:
+            # 先原地再抬高撤离，拉大与台面/邻物的垂直距离后再收臂。只抬
+            # APPROACH_LIFT(6cm) 就回 home 时，夹着的红方块会从绿长方体上方
+            # 擦过并把它扫倒（2026-12-17 Web 重测实录）。带物限速保持
+            # ARM_VEL_CARRY；额外抬升只改 Z、不改姿态，失败仅说明余量不足。
+            yield MoveArm(lambda: self.relative_pose(dz=0.085),
+                          tol=0.045, timeout=12, reach_tol=0.055, rtol=0.25, soft=True)
             yield GoHome()
             # 抬起瞬间还夹着不等于能一路端回 home: 回程中可能从指间滑脱,
             # 物体落回台面而 held 仍记着它, 旧逻辑会误报 SUCCEEDED。收尾后
