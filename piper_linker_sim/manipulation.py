@@ -1185,7 +1185,10 @@ class Manipulator:
             max_residual=0.014)
         yield from self._cartesian_move(
             lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj),
-            n=8, tol=0.035, timeout=8, reach_tol=0.018, rtol=0.12, soft=True)
+            # 下探段位置优先: 腕部靠近工位边缘时姿态残差偶尔到 0.13rad, 原 0.12
+            # 会假报不可达; 后续 _align_hand 的闭环精修会再收敛姿态 (实测 16:15
+            # 实时回归位置误差仅 6mm 却卡在 0.13rad)。
+            n=8, tol=0.035, timeout=8, reach_tol=0.018, rtol=0.18, soft=True)
         yield from self._align_hand(
             lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj))
         # 位置到位不等于掌腔对准: 腕部姿态静差会让掌面倾斜, 中心只差几毫米时
