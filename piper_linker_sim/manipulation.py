@@ -46,16 +46,6 @@ import numpy as np
 
 log = logging.getLogger("manipulation")
 
-# 诊断开关: 仅在显式设置 PIPER_DEBUG_LOG 时把技能内部的对位日志落盘。
-_debug_log_path = os.environ.get("PIPER_DEBUG_LOG")
-if _debug_log_path:
-    _debug_handler = logging.FileHandler(_debug_log_path, encoding="utf-8")
-    _debug_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    _debug_handler.setLevel(logging.DEBUG)
-    log.addHandler(_debug_handler)
-    log.setLevel(logging.DEBUG)
-    log.propagate = False
-
 # 多进程 IK 初值搜索。一次抓放里有很多困难的笛卡尔航点; 原实现每个航点
 # 在物理循环里串行扫 ~22 个初值, 每个初值 ~46ms, 正好把 1s 预算耗尽,
 # 肉眼就是每走一段停一秒。各初值彼此独立, 可以放到 fork 出来的常驻进程池:
@@ -319,12 +309,15 @@ class Kinematics:
                     if score < best_score:
                         best_q, best_e, best_score = q, e, score
                 # 前 22 个初值是旧版一秒预算内通常能覆盖的集合, 先只算这一组。
-                # 若这一组已得到可用解就停 (保持原来的快速路径); 若明显没解好,
-                # 继续并行评估表内其余初值, 而不是把半成品误报成"不可达"
-                # (实时回归曾出现位置误差 26mm/姿态 0.13rad 的假不可达)。
+                # 只要这组解的位置已到 10mm、姿态误差已在 0.14rad 内, 就足够
+                # 所有 MoveArm 使用 (最紧的 rtol 也是 0.15), 后续闭环对位会再
+                # 精修, 不能为了多榨 0.03rad 姿态把余下 24 个初值也扫一遍 ——
+                # 实测那会把每个航点的阻塞从 ~0.23s 拖到 ~0.43s, 单次抓取
+                # 多等数秒且让实时画面一顿一顿。只有这一组确实不好时才回退扫全表,
+                # 防止把半成品误报成"不可达" (曾出现 26mm/0.13rad 的假不可达)。
                 if (start + _IK_POOL._processes >= 22 and best_e is not None
                         and np.linalg.norm(best_e[:3]) <= 0.010
-                        and np.linalg.norm(best_e[3:]) <= 0.05):
+                        and np.linalg.norm(best_e[3:]) <= 0.14):
                     break
         except Exception as exc:           # noqa: BLE001
             log.warning("IK 进程池调用失败, 回退串行: %s", exc)
@@ -574,7 +567,8 @@ class MoveArm(_Step):
 
     def __init__(self, pose_fn, tol: float = 0.010, rtol: float = 0.10,
                  timeout: float = 15.0, reach_tol: float = 0.022,
-                 contact_stop_obj: str | None = None, soft: bool = False):
+                 contact_stop_obj: str | None = None, soft: bool = False,
+                 preset_q=None):
         super().__init__(timeout)
         self.pose_fn = pose_fn
         self.seed_list = None       # 本步固定的初值表
@@ -586,7 +580,7 @@ class MoveArm(_Step):
         self.contact_stop_obj = contact_stop_obj
         # soft: 收尾动作 (撤离/抬起), 差一点没到位不算任务失败
         self.soft = soft
-        self.q = None
+        self.q = None if preset_q is None else np.asarray(preset_q, dtype=float).copy()
 
     SOLVE_BUDGET = 1.0         # 后台线程里单次求解的墙钟上限 (秒); 正常 30ms 就完
 
@@ -1088,7 +1082,8 @@ class Manipulator:
     # ── 动作序列 ─────────────────────────────────────────────────────────────
     def _cartesian_move(self, target_fn, n: int = 8, tol: float = 0.010,
                         timeout: float = 8.0, reach_tol: float = 0.026,
-                        soft: bool = False, rtol: float = 0.30):
+                        soft: bool = False, rtol: float = 0.30,
+                        interpolate_joints: bool = True):
         """沿笛卡尔直线把运动拆成 n 段小位移.
 
         位置执行器只能按关节走, 一次解出终点再让关节插值过去, 手在途中会大幅
@@ -1099,11 +1094,30 @@ class Manipulator:
         """
         p_end, q_end = target_fn()
         p0 = self.d.xpos[self.kin.hand].copy()
+        if not interpolate_joints:
+            for k in range(1, n + 1):
+                p_k = p0 + (np.asarray(p_end) - p0) * (k / n)
+                yield MoveArm(lambda p=p_k, q=q_end: (p, q),
+                              tol=tol, timeout=timeout, reach_tol=reach_tol,
+                              rtol=rtol, soft=soft)
+            return
+        # 官方 native 运行时把运动插值和物理放在同一条实时时间线；我们的
+        # 六个关节位置执行器本身就会按 ARM_VEL 对 q 指令做限速插值。原先每个
+        # 毫米级航点都重新全局 IK 一次, 一次抓取 35 个航点要阻塞十余秒。
+        # 一条笛卡尔直线只解终点一次, 再用同一构型分支的关节空间直线细分,
+        # 既保证 n 段缓启动/小步跟踪, 又把 IK 次数从 n 次降到 1 次。
+        q_end, pe, re = self.kin.solve(p_end, q_end)
+        if pe > reach_tol or re > rtol:
+            raise MotionError(
+                f"目标位姿不可达 (位置误差 {pe*1000:.0f}mm, 姿态误差 {re:.2f}rad): "
+                "目标点应在臂的工作空间内")
+        q0 = self.d.qpos[:ARM_DOF].copy()
         for k in range(1, n + 1):
             p_k = p0 + (np.asarray(p_end) - p0) * (k / n)
             yield MoveArm(lambda p=p_k, q=q_end: (p, q),
                           tol=tol, timeout=timeout, reach_tol=reach_tol,
-                          rtol=rtol, soft=soft)
+                          rtol=rtol, soft=soft,
+                          preset_q=q0 + (q_end - q0) * (k / n))
 
     def _pin_wrist(self, obj: str):
         """原地把腕部转到平抓朝向 (对应真机 arm.pin_wrist_in_place()).
@@ -1140,10 +1154,6 @@ class Manipulator:
                           tol=joint_tol, timeout=6, reach_tol=0.022, rtol=0.16,
                           soft=True)
             err = tp - self.d.xpos[self.kin.hand]
-            log.debug("align-hand round=%d residual=%.1fmm offset=%s err=%s",
-                      _round + 1, float(np.linalg.norm(err)) * 1000,
-                      np.round(offset * 1000, 1).tolist(),
-                      np.round(err * 1000, 1).tolist())
             if float(np.linalg.norm(err)) < tol:
                 break
             # 阻尼反馈: MoveArm 对目标微移的实际响应会放大 (实测约 2.2 倍),
@@ -1251,16 +1261,21 @@ class Manipulator:
         全程保持平抓, 避免翻转丢件)"""
         # 带物时关节限速只有 0.14rad/s, 去左侧/中间比右侧要跨更大的关节角;
         # 旧 timeout=6 会在第一段航点只走了一小半时误判"运动超时"并丢任务。
+        # 圆柱与方块的抓取几何不同: 圆柱体在松手瞬间更容易被指尖带偏滚动,
+        # 放置段仍逐航点求 IK 让手沿标定笛卡尔直线缓慢下降。
+        place_interp = obj != "task_blue_cylinder"
         yield from self._cartesian_move(
             lambda: self.kin.hand_for_object(self.place_pos[place], lift=PLACE_LIFT, obj=obj),
-            n=5, tol=0.050, timeout=25, reach_tol=0.090)
+            n=5, tol=0.050, timeout=25, reach_tol=0.090,
+            interpolate_joints=place_interp)
         # 下压段容差放宽: 落点精度由后面的闭环对位保证 (见 _align_pose),
         # 手臂在台面外侧本就接近可达边界, 卡 2cm 会让整个放置判失败
         yield from self._cartesian_move(
             # 下压段关节容差放宽: 落点精度交给后面的闭环对位 (soft), 腕部 j5
             # 只有 kp=10, 硬卡 0.014rad 会在贴着台面时卡住超时
             lambda: self.kin.hand_for_object(self._place_target(place, obj), obj=obj),
-            n=3, tol=0.050, timeout=20, reach_tol=0.090)
+            n=3, tol=0.050, timeout=20, reach_tol=0.090,
+            interpolate_joints=place_interp)
         for _ in range(8):
             # 闭环对位是"锦上添花": 腕部 j5 只有 kp=10, 贴近关节限位时稳态残差
             # 能到 0.04rad 拉不下来。此时落点通常已经很好, 差一点不该判任务失败
@@ -1335,8 +1350,6 @@ class Manipulator:
         """
         cur = self.object_pos(obj)
         err = self._place_target(place, obj) - cur
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug("align %s: err=%s", place, np.round(err * 1000).tolist())
         # 单次修正限幅小一点、多修几次: 现在物体是**摩擦夹持**, 一次挪太多
         # 会在手里滑动, 反而越修越偏
         err = np.clip(err, -0.02, 0.02)
