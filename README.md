@@ -108,7 +108,9 @@ rbnx chat
 - "查询仿真状态" / "复位仿真"
 
 仿真画面: 浏览器打开 `http://<本机IP>:8010` (WebGL 实时三维)；旧 MJPEG 交互页在
-`http://<本机IP>:8010/legacy`。
+`http://<本机IP>:8010/legacy`。WebGL 前端以约 60 Hz 节拍渲染，并从
+`/web/state.bin` 读取低延迟 float32 位姿帧；HUD 分开显示实际渲染 fps 与状态同步 Hz
+（布局及实测见 `piper_linker_sim/README.md`）。
 
 ## 场景与相机
 

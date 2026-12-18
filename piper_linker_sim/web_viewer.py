@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,15 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
-_CACHE: dict[str, Any] = {"model_id": None, "scene": None, "gids": None}
+_CACHE: dict[str, Any] = {"model_id": None, "scene": None, "gids": None, "gids_arr": None}
+
+# Compact per-frame transport for the browser viewer.  JSON is convenient for
+# scripts, but serialising and parsing ~1200 rounded floats at 60 Hz wastes
+# most of the frame budget.  The binary endpoint is a tiny little-endian header
+# followed by ``ngeom * 12`` float32 values (x,y,z, then a row-major 3x3
+# rotation).  See README for the layout; the JSON endpoint stays supported.
+_STATE_HEADER = struct.Struct("<4sIIId6f")
+_STATE_MAGIC = b"RBS1"
 
 # Only the visual groups are exported (0 = primitive scene/objects, 2 = robot
 # visuals); group 3 collision helper meshes and invisible sites are omitted.
@@ -131,7 +140,8 @@ def install(app: FastAPI, sim: dict[str, Any], root: Path) -> None:
         model = sim["model"]
         if _CACHE["model_id"] != id(model):
             scene, gids = _build_scene(model)
-            _CACHE.update(model_id=id(model), scene=scene, gids=gids)
+            _CACHE.update(model_id=id(model), scene=scene, gids=gids,
+                          gids_arr=np.asarray(gids, dtype=np.intp))
         # Standard gzip is understood directly by browsers because the 96
         # source meshes contain about 0.5M triangles.
         body = gzip.compress(
@@ -151,7 +161,8 @@ def install(app: FastAPI, sim: dict[str, Any], root: Path) -> None:
         lock = sim["lock"]
         if _CACHE["model_id"] != id(model):
             scene, gids = _build_scene(model)
-            _CACHE.update(model_id=id(model), scene=scene, gids=gids)
+            _CACHE.update(model_id=id(model), scene=scene, gids=gids,
+                          gids_arr=np.asarray(gids, dtype=np.intp))
         gids = _CACHE["gids"]
         with lock:
             poses = np.empty((len(gids), 12), dtype=np.float32)
@@ -169,6 +180,30 @@ def install(app: FastAPI, sim: dict[str, Any], root: Path) -> None:
                 "task": manipulator.task_status() if manipulator is not None else {},
             }
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.get("/web/state.bin")
+    def web_state_bin() -> Response:
+        """Latest live geom poses in a compact float32 frame (~4.8 KiB)."""
+        model = sim["model"]
+        data = sim["data"]
+        lock = sim["lock"]
+        if _CACHE["model_id"] != id(model):
+            scene, gids = _build_scene(model)
+            _CACHE.update(model_id=id(model), scene=scene, gids=gids,
+                          gids_arr=np.asarray(gids, dtype=np.intp))
+        gids = _CACHE["gids_arr"]
+        with lock:
+            poses = np.empty((len(gids), 12), dtype="<f4")
+            poses[:, 0:3] = data.geom_xpos[gids]
+            poses[:, 3:12] = data.geom_xmat[gids].reshape(-1, 9)
+            header = _STATE_HEADER.pack(
+                _STATE_MAGIC, len(gids), int(data.ncon),
+                1 if sim["paused"] else 0, float(data.time),
+                *(float(x) for x in data.qpos[:6]),
+            )
+            payload = header + poses.tobytes()
+        return Response(payload, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
 
     # / remains the primary URL, now pointing at the WebGL viewer; keep the
     # previous MJPEG dashboard reachable at /legacy for diagnostics.

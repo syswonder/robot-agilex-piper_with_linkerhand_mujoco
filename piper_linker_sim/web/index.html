@@ -133,7 +133,14 @@ const fill=new THREE.DirectionalLight(0x88caff,1.15); fill.position.set(-1.0,.4,
 const rim=new THREE.DirectionalLight(0x9efbea,1.15); rim.position.set(.9,.8,.75); scene.add(rim);
 const warm=new THREE.PointLight(0xffcb8e,.62,.9,2); warm.position.set(.55,-.18,.25); scene.add(warm);
 
-let defs=[],meshGeoms=[],stateOK=false,frameReq=0,lastFpsAt=performance.now(),pollFrames=0,renderFrames=0;
+let defs=[],meshGeoms=[],stateOK=false,pendingState=null;
+// The panel reports two independent clocks: actual WebGL frames submitted to
+// the display and completed state syncs.  Neither is a hard-coded animation.
+const RENDER_INTERVAL_MS=1000/60, STATE_INTERVAL_MS=1000/60;
+let perf={renderFps:0,stateFps:0,appliedFps:0,stateMs:0,stateMsMax:0,renderFrames:0,stateFrames:0};
+let lastFpsAt=performance.now(),lastReadoutAt=0,renderCount=0,stateCount=0,appliedCount=0,stateLatencySum=0,stateLatencyMax=0;
+let frameBudget=0,lastFrameClock=0;
+window.__PERF=perf;
 const geoCache=new Map(),tmpM=new THREE.Matrix4();
 function geometryFor(d){
   if(d.type==='mesh'){
@@ -185,9 +192,12 @@ async function boot(){
   window.__debug={setView,camera,controls,scene,renderer,geoms:meshGeoms};
   $('loading').classList.add('hidden');
   setTimeout(()=>$('loading').style.display='none',550);
+  lastFpsAt=performance.now();
   poll();
 }
 function applyState(s){
+  // Float32 views point at the little-endian binary frame received from
+  // /web/state.bin.  No JSON parse or per-geometry objects are created.
   const box=s.poses,n=meshGeoms.length;
   for(let i=0;i<n;i++){
     const o=box[i*12],p=i*12, obj=meshGeoms[i].obj;
@@ -195,25 +205,63 @@ function applyState(s){
     obj.matrix.copy(tmpM); obj.matrixWorldNeedsUpdate=true;
   }
 }
-function updateHud(s){
+function updateReadout(s,now){
+  if(now-lastReadoutAt<100)return;
+  lastReadoutAt=now;
   $('simTime').innerHTML=s.time.toFixed(2)+'<small>s</small>';
   $('ncon').textContent=s.ncon;
   if(s.arm_rad){const cells=$('joints').children;s.arm_rad.forEach((v,i)=>{if(cells[i])cells[i].lastElementChild.textContent=(v*180/Math.PI).toFixed(1)+'°'})}
-  const now=performance.now(),dt=(now-lastFpsAt)/1000;
-  if(dt>=.45){$('uiFps').innerHTML=Math.round(pollFrames/dt)+'<small>fps</small>';pollFrames=0;lastFpsAt=now}
+}
+function updatePerf(now){
+  const dt=(now-lastFpsAt)/1000;
+  if(dt<.5)return;
+  perf.renderFps=renderCount/dt;
+  perf.stateFps=stateCount/dt;
+  perf.appliedFps=appliedCount/dt;
+  perf.stateMs=stateCount?stateLatencySum/stateCount:0;
+  perf.stateMsMax=stateLatencyMax;
+  perf.renderFrames+=renderCount;
+  perf.stateFrames+=stateCount;
+  $('uiFps').innerHTML=Math.round(perf.renderFps)+'<small>fps</small>';
+  $('uiFps').title=`WebGL 实际渲染 ${perf.renderFps.toFixed(1)} fps · 状态同步 ${perf.stateFps.toFixed(1)} Hz · 界面应用 ${perf.appliedFps.toFixed(1)} Hz`;
+  $('engineState').textContent=`● WebGL · 同步 ${Math.round(perf.stateFps)} Hz`;
+  renderCount=stateCount=appliedCount=0;stateLatencySum=stateLatencyMax=0;lastFpsAt=now;
+  window.__PERF={...perf};
+}
+function decodeState(buffer){
+  if(buffer.byteLength<48)throw Error('short state frame');
+  const v=new DataView(buffer);
+  if(v.getUint8(0)!==82||v.getUint8(1)!==66||v.getUint8(2)!==83||v.getUint8(3)!==49)throw Error('bad state magic');
+  const n=v.getUint32(4,true);
+  if(n!==meshGeoms.length||buffer.byteLength!==48+n*48)throw Error('state frame size mismatch');
+  return {time:v.getFloat64(16,true),ncon:v.getUint32(8,true),arm_rad:new Float32Array(buffer,24,6),poses:new Float32Array(buffer,48,n*12),receivedAt:performance.now()};
 }
 async function poll(){
-  let s;try{
-    const r=await fetch('/web/state',{cache:'no-store'});if(!r.ok)throw Error(r.status);s=await r.json();
-    if(!stateOK){stateOK=true;$('conn').classList.remove('offline');$('connText').textContent='实时连接';$('engineState').textContent='● WebGL 渲染中'}
-    applyState(s); updateHud(s); pollFrames++;
+  let ok=false,elapsed=0;
+  const t0=performance.now();
+  try{
+    const r=await fetch('/web/state.bin',{cache:'no-store'});if(!r.ok)throw Error(r.status);
+    const s=decodeState(await r.arrayBuffer());
+    elapsed=performance.now()-t0;
+    pendingState=s;stateCount++;stateLatencySum+=elapsed;stateLatencyMax=Math.max(stateLatencyMax,elapsed);ok=true;
+    if(!stateOK){stateOK=true;$('conn').classList.remove('offline');$('connText').textContent='实时连接';$('engineState').textContent='● WebGL · 实时同步'}
   }catch(e){stateOK=false;$('conn').classList.add('offline');$('connText').textContent='连接中断';$('engineState').textContent='○ 等待仿真服务'}
-  frameReq=requestAnimationFrame(poll);
+  // One request in flight; poll at a bounded cadence on timers rather than on
+  // requestAnimationFrame, so a slow/composited frame cannot starve the data.
+  setTimeout(poll,ok?Math.max(0,STATE_INTERVAL_MS-elapsed):250);
 }
 renderer.setAnimationLoop(()=>{
-  if(!stateOK){controls.update();renderer.render(scene,camera);return}
-  controls.update();renderer.render(scene,camera);renderFrames++;
+  const now=performance.now();
+  if(!lastFrameClock)lastFrameClock=now;
+  frameBudget=Math.min(frameBudget+Math.min(now-lastFrameClock,100),RENDER_INTERVAL_MS);
+  lastFrameClock=now;
+  if(frameBudget+.5<RENDER_INTERVAL_MS)return;
+  frameBudget=Math.max(0,Math.min(frameBudget-RENDER_INTERVAL_MS,RENDER_INTERVAL_MS));
+  if(stateOK&&pendingState){const s=pendingState;pendingState=null;applyState(s);updateReadout(s,now);appliedCount++}
+  controls.update();renderer.render(scene,camera);renderCount++;
+  updatePerf(now);
 });
+document.addEventListener('visibilitychange',()=>{lastFpsAt=performance.now();renderCount=stateCount=appliedCount=0;stateLatencySum=stateLatencyMax=0;frameBudget=0;lastFrameClock=0});
 boot().catch(e=>{console.error(e);$('loadText').textContent='WebGL 场景加载失败';$('error').textContent=String(e?.stack||e);document.querySelector('.spinner').style.display='none'});
 </script>
 </body>
