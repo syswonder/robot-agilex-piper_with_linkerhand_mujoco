@@ -38,6 +38,7 @@ import logging
 import math
 import multiprocessing as mp
 import os
+import threading
 import time
 import uuid
 
@@ -105,8 +106,15 @@ GRASP_CONTACT_MIN = 3
 GRASP_FORCE_MIN = 0.3      # N (手-物接触法向力合计)
 
 ARM_VEL = 1.2         # 关节指令限速 (rad/s, 仿真时间)
-ARM_VEL_CARRY = 0.14   # 手上夹着东西时限速 (实测 0.30 在回 home 时仍可能滑脱, 降速留余量)
+# 带物搬运/回 home 的关节限速。旧值 0.14 让每次搬运白白多花 6~10 秒；在
+# 触觉判定、抬升复核和回 home 复核都保留的前提下，红/绿方块六种抓放组合及
+# 蓝色圆柱到右侧均验证可稳定夹持。圆柱仍保留严格对位精度（见 _pick_seq）。
+ARM_VEL_CARRY = 0.30
 HAND_VEL = 2.0
+
+# 放置微调只需要把物体带到放置区并保证松手后稳定落台，不追求过定义的小数
+# 毫米级重复对准。进入该阈值后继续空转轮次不再改善落点，反而白白增加等待。
+PLACE_ALIGN_STOP_M = 0.012
 
 # 物体: 键为仿真名, 别名供 VLM 用中文/简称指代
 OBJECTS: dict[str, dict] = {
@@ -568,7 +576,7 @@ class MoveArm(_Step):
     def __init__(self, pose_fn, tol: float = 0.010, rtol: float = 0.10,
                  timeout: float = 15.0, reach_tol: float = 0.022,
                  contact_stop_obj: str | None = None, soft: bool = False,
-                 preset_q=None):
+                 preset_q=None, plan_only: bool = False):
         super().__init__(timeout)
         self.pose_fn = pose_fn
         self.seed_list = None       # 本步固定的初值表
@@ -581,60 +589,70 @@ class MoveArm(_Step):
         # soft: 收尾动作 (撤离/抬起), 差一点没到位不算任务失败
         self.soft = soft
         self.q = None if preset_q is None else np.asarray(preset_q, dtype=float).copy()
+        # plan_only: 只在后台解出目标构型, 不驱动机械臂; 用于笛卡尔直线
+        # 轨迹一次性求终点, 求解期间物理与 HTTP 循环完全不停。
+        self.plan_only = plan_only
+        self._ik_thread = None
+        self._ik_result = None
+        self._ik_candidates = []
+        self._ik_best = None
 
     SOLVE_BUDGET = 1.0         # 后台线程里单次求解的墙钟上限 (秒); 正常 30ms 就完
 
+    def _launch_ik(self, ctl):
+        """在后台线程启动一次完整求解; 物理循环只轮询, 不再等待进程池。"""
+        tp, tq = self._ik_candidates[self.cand_i]
+        self._ik_result = None
+
+        def _work():
+            try:
+                self._ik_result = ("ok", ctl.kin.solve(tp, tq))
+            except BaseException as exc:  # noqa: BLE001
+                self._ik_result = ("error", exc)
+
+        self._ik_thread = threading.Thread(target=_work, name="piper-ik-request", daemon=True)
+        self._ik_thread.start()
+
     def tick(self, ctl, dt, nsteps):
         if self.q is None:
-            cands = self.pose_fn()
-            if not isinstance(cands, list):
-                cands = [cands]
-            # 逆解每帧只给一点点预算: 单次求解 30ms 起、难解的目标实测 4.2s, 而它
-            # 是在物理循环里调的 —— 同步跑就是画面卡死、录制掉帧。预算内没解好
-            # 就这一帧不推进, 下一帧**从上次断的初值接着扫**, 所以精度不掉,
-            # 只是这一段动作晚几百毫秒开始。
-            best = None                      # (pe, q, pe, re)
-            while self.cand_i < len(cands):
-                tp, tq = cands[self.cand_i]
-                if self.seed_list is None:
-                    # 初值表在这一轮里固定住: 续解靠"扫到第几个"的游标,
-                    # 表一变 (头两项是当前构型/上次的解) 游标就指歪了
-                    self.seed_list = ctl.kin.default_seeds()
-                q, pe, re = ctl.kin.solve(tp, tq, budget_s=self.SOLVE_BUDGET,
-                                          seeds=self.seed_list,
-                                          seed_start=self.seed_cursor)
-                self.seed_cursor = ctl.kin.last_seed_index
-                if not ctl.kin.scan_complete and not (
-                        pe <= self.reach_tol and re <= 0.30):
-                    # 初值表还没扫完 (这一帧预算用光了): 这一步先不推进, 下一帧
-                    # **从断点接着扫**。最终拿到的解和不限时跑出来的一模一样
-                    # (截断的解绝不会被采纳), 区别只是这一步晚几十毫秒开始 ——
-                    # 实测"截断就采纳"会让细粒度控制路径掉到 7/9, "扫完再采纳"
-                    # 两种粒度都是 9/9
+            if self._ik_thread is None:
+                cands = self.pose_fn()
+                if not isinstance(cands, list):
+                    cands = [cands]
+                self._ik_candidates = [(np.asarray(tp, dtype=float), np.asarray(tq, dtype=float))
+                                       for tp, tq in cands]
+                self.cand_i = 0
+                self._ik_best = None
+                if not self._ik_candidates:
+                    raise MotionError("逆解没有任何候选位姿")
+                self._launch_ik(ctl)
+                return False
+            if self._ik_thread.is_alive():
+                return False
+            outcome = self._ik_result
+            self._ik_thread = None
+            if not outcome:
+                raise MotionError("逆解线程未返回结果")
+            if outcome[0] == "error":
+                raise MotionError(f"逆解失败: {outcome[1]}")
+            q, pe, re = outcome[1]
+            if self._ik_best is None or pe < self._ik_best[0]:
+                self._ik_best = (pe, q, pe, re)
+            if pe <= self.reach_tol and re <= self.rtol:
+                self.q = np.asarray(q, dtype=float).copy()
+            else:
+                self.cand_i += 1
+                if self.cand_i < len(self._ik_candidates):
+                    self._launch_ik(ctl)
                     return False
-                if pe <= self.reach_tol and re <= 0.30:
-                    best = (pe, q, pe, re)
-                    break
-                if best is None or pe < best[0]:
-                    best = (pe, q, pe, re)
-                if self.seed_cursor >= len(self.seed_list):
-                    self.cand_i += 1          # 这个候选位姿扫完了, 换下一个
-                    self.seed_cursor = 0
-                    self.seed_list = None
-                    continue
-                break
-            if best is None:
-                raise MotionError("逆解没有任何候选初值可用")
-            _, q, pe, re = best
-            if (self.tries < self.SOLVE_TRIES and self.cand_i < len(cands)
-                    and (pe > self.reach_tol or re > self.rtol)):
-                self.tries += 1
-                return False                  # 下一帧接着扫初值 (这一帧不推进)
-            if pe > self.reach_tol or re > self.rtol:
-                raise MotionError(
-                    f"目标位姿不可达 (位置误差 {pe*1000:.0f}mm, 姿态误差 {re:.2f}rad): "
-                    f"目标点应在臂的工作空间内")
-            self.q = q
+                _, q_best, pe_best, re_best = self._ik_best
+                if pe_best > self.reach_tol or re_best > self.rtol:
+                    raise MotionError(
+                        f"目标位姿不可达 (位置误差 {pe_best*1000:.0f}mm, 姿态误差 {re_best:.2f}rad): "
+                        f"目标点应在臂的工作空间内")
+                self.q = np.asarray(q_best, dtype=float).copy()
+        if self.plan_only:
+            return True
         # 抓取反射: 手掌已到物体上方、手指一碰到物体就停, 避免继续下压把物体推走
         if self.contact_stop_obj and ctl.object_hand_contacts(self.contact_stop_obj) > 0 \
                 and ctl.object_in_palm_distance(self.contact_stop_obj) < 0.08:
@@ -1106,11 +1124,11 @@ class Manipulator:
         # 毫米级航点都重新全局 IK 一次, 一次抓取 35 个航点要阻塞十余秒。
         # 一条笛卡尔直线只解终点一次, 再用同一构型分支的关节空间直线细分,
         # 既保证 n 段缓启动/小步跟踪, 又把 IK 次数从 n 次降到 1 次。
-        q_end, pe, re = self.kin.solve(p_end, q_end)
-        if pe > reach_tol or re > rtol:
-            raise MotionError(
-                f"目标位姿不可达 (位置误差 {pe*1000:.0f}mm, 姿态误差 {re:.2f}rad): "
-                "目标点应在臂的工作空间内")
+        # 终点逆解同样异步完成: 只规划、不驱动机械臂; 求解期间物理照常步进。
+        planner = MoveArm(lambda: (p_end, q_end), timeout=timeout,
+                          reach_tol=reach_tol, rtol=rtol, soft=soft, plan_only=True)
+        yield planner
+        q_end = planner.q
         q0 = self.d.qpos[:ARM_DOF].copy()
         for k in range(1, n + 1):
             p_k = p0 + (np.asarray(p_end) - p0) * (k / n)
@@ -1182,6 +1200,9 @@ class Manipulator:
                  垂直净空。此前"不回 home、停在原地等 place"的尝试会让
                  夹持在下降/平移中滑脱（2026-12-17 隔离实测），已弃用。
         """
+        # 方块/长方体在 0.022rad 内环阈值下即可稳定收敛；圆柱接触面小，
+        # 放宽到 0.022 会在低位闭环中横跳并最终假报不可达，必须沿用 0.020。
+        align_joint_tol = 0.020 if obj == "task_blue_cylinder" else 0.022
         yield from self._pin_wrist(obj)
         yield SetHand(HAND_OPEN, settle=0.3)
         yield from self._cartesian_move(
@@ -1192,7 +1213,7 @@ class Manipulator:
         # 碰到物体并把它推倒, 后面再对准已经来不及。
         yield from self._align_hand(
             lambda: self.kin.hand_for_object(self.object_pos(obj), lift=APPROACH_LIFT, obj=obj),
-            max_residual=0.014)
+            joint_tol=align_joint_tol, max_residual=0.014)
         yield from self._cartesian_move(
             lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj),
             # 下探段位置优先: 腕部靠近工位边缘时姿态残差偶尔到 0.13rad, 原 0.12
@@ -1200,7 +1221,8 @@ class Manipulator:
             # 实时回归位置误差仅 6mm 却卡在 0.13rad)。
             n=8, tol=0.035, timeout=8, reach_tol=0.018, rtol=0.18, soft=True)
         yield from self._align_hand(
-            lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj))
+            lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj),
+            joint_tol=align_joint_tol)
         # 位置到位不等于掌腔对准: 腕部姿态静差会让掌面倾斜, 中心只差几毫米时
         # 腔体几何偏差仍可能到 2~3cm; 此时合拢四指会不对称地推走甚至拖倒物体
         # (压力测试红方块被向 -x 拖 72mm 并倒下)。合指前按真实手基座位姿检查,
@@ -1283,6 +1305,11 @@ class Manipulator:
             # 0.10 会让"锦上添花"的对位步骤把整个任务判失败
             yield MoveArm(lambda: self._align_pose(obj, place),
                           tol=0.014, timeout=10, reach_tol=0.090, rtol=0.25, soft=True)
+            # 残差已进入安全落点范围就提前结束后续重复微调；仍由松手后的
+            # 台面支撑/XY/高度复核兜底，未真正落稳不会被判成功。
+            if float(np.linalg.norm(
+                    self.object_pos(obj) - self._place_target(place, obj))) <= PLACE_ALIGN_STOP_M:
+                break
         # 张手让物体自己落到台面上 (真机也是 hand.open_palm()): 手指是往外
         # 转的, 只会松开、不会再把物体推走
         yield SetHand(HAND_OPEN, settle=0.5)
