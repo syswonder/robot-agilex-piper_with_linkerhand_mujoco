@@ -7,10 +7,10 @@
 蓝色圆柱) 和 3 处放置区标记 (左/中/右), 两台相机看着工作区。通过 `rbnx chat`
 可以直接问"你有哪些技能"、"桌面上有什么", 并说"抓起红色方块"、"放到右边"。
 
-**双层架构**(ROS 2 走 Docker Humble,本机是 Ubuntu 24.04):
+**双层架构**(ROS 2 Humble 与原生 MuJoCo；本仓库按实际部署文档为准):
 
 ```
-浏览器 viewer ← MJPEG │ piper_linker_sim (原生, Python 3.13, :8010)
+浏览器 WebGL viewer ← HTTP 实时位姿 │ piper_linker_sim (原生, .venv Python, :8010)
                      │  ├── manipulation.py  逆解 + 抓取/放置状态机
                      │  └── /objects /camera/<n>/frame.jpg /manipulation/*
                      │ WebSocket 客户端 (bridge_client.py, 30Hz state)
@@ -36,7 +36,9 @@
 
 `pick_object` 与 `place_object` 各自注册 `<id>/status` 和 `<id>/cancel`, Executor
 据此把它们判定为异步能力: 调用立即返回 `run_id`, 后台跑完整段运动, 每 2s 轮询
-状态直到终态。一次完整"抓起来→放到右边"约 10s 仿真时间。
+状态直到终态。2026-12-18 的连续轨迹版在真实全栈中两轮文字任务从发送到物理完成
+分别约 36.8 s、31.1 s（含 Pilot 接单与 Python/JSON 事件回传；计时见
+`piper_linker_sim/README.md`），实际 wall-clock 受录制负载影响，不外推到其他机器。
 
 详细能力说明、抓取实现细节和已知边界见
 [`skills/piper_linker/CAPABILITY.md`](skills/piper_linker/CAPABILITY.md)。
@@ -74,7 +76,8 @@
     ├── piper/                   # Piper MJCF + 84 个网格 (AgileX 上游, 未改)
     ├── linkerhand_o6_right/     # O6 右手 MJCF + 12 个网格
     ├── server.py                # HTTP API + bridge 客户端 + 渲染
-    ├── manipulation.py          # 抓放状态机 + IK
+    ├── web_viewer.py / web/     # Three.js r180 WebGL 实时几何前端 (/legacy 保留旧 MJPEG)
+    ├── manipulation.py          # 抓放状态机 + 异步 IK + C2 连续关节轨迹
     ├── tools/                   # 回归/标定工具 (pick_place_matrix 等)
     ├── PROVENANCE.md            # 逐文件溯源与修改清单
     └── README.md
@@ -104,7 +107,8 @@ rbnx chat
 - "机械臂前伸" / "回到初始姿态" / "把 joint2 转到 2 弧度"
 - "查询仿真状态" / "复位仿真"
 
-仿真画面: 浏览器打开 `http://<本机IP>:8010` (MJPEG viewer)。
+仿真画面: 浏览器打开 `http://<本机IP>:8010` (WebGL 实时三维)；旧 MJPEG 交互页在
+`http://<本机IP>:8010/legacy`。
 
 ## 场景与相机
 
@@ -188,8 +192,10 @@ URDF 使用 `package://` 引用网格 (robot_state_publisher 只需运动学, �
 
 **确定性 fake VLM**：`tests/` 下的三个场景（跑法见
 [`tests/README.md`](tests/README.md)），用于把 VLM 这一层排除掉、只验证 skill →
-仿真链路。另有 3 物体 × 3 放置区的全遍历：`tools/pick_place_matrix.py`。最近一次实跑（当前布局）：9/9 成功，
-落点误差 1.1~2.1cm，单次任务 26.7~36.1s 仿真时间。
+仿真链路。另有 3 物体 × 3 放置区的全遍历：`tools/pick_place_matrix.py`。
+早期审计为 9/9 成功、落点误差 1.1~2.1cm；2026-12-18 连续轨迹版本在隔离仿真中
+对 7 种“物体→放置区”组合各做 2 次回归，14/14 成功。完整复测口径、耗时与
+平滑度数据集中在 `piper_linker_sim/README.md`，不要把不同日期的数字混为同一基线。
 
 ## 已知边界 (下一步)
 

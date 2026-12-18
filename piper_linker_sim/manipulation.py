@@ -110,6 +110,9 @@ ARM_VEL = 1.2         # 关节指令限速 (rad/s, 仿真时间)
 # 触觉判定、抬升复核和回 home 复核都保留的前提下，红/绿方块六种抓放组合及
 # 蓝色圆柱到右侧均验证可稳定夹持。圆柱仍保留严格对位精度（见 _pick_seq）。
 ARM_VEL_CARRY = 0.30
+ARM_ACCEL = 4.0       # 空载轨迹的关节加速度上限 (rad/s^2)
+ARM_ACCEL_CARRY = 1.2 # 带物轨迹的关节加速度上限, 降低松手/换向时的冲击
+ARM_TRAJ_MIN_S = 0.30
 HAND_VEL = 2.0
 
 # 放置微调只需要把物体带到放置区并保证松手后稳定落台，不追求过定义的小数
@@ -653,31 +656,163 @@ class MoveArm(_Step):
                 self.q = np.asarray(q_best, dtype=float).copy()
         if self.plan_only:
             return True
-        # 抓取反射: 手掌已到物体上方、手指一碰到物体就停, 避免继续下压把物体推走
-        if self.contact_stop_obj and ctl.object_hand_contacts(self.contact_stop_obj) > 0 \
-                and ctl.object_in_palm_distance(self.contact_stop_obj) < 0.08:
-            return True
-        # 积分补偿存在 Manipulator 上, 跨步骤延续: 每个小航点都是一个独立
-        # MoveArm, 若每段都从 0 重新积分, 段与段之间指令会跳一整份补偿量
-        # (腕部可达 0.16rad), 看上去就是机械臂一颤一颤。
-        # 只在"指令已经追上目标"时才积分 (抗饱和): 运动过程中就积累的话,
-        # 到位时补偿已经过量, 会在 kp=10 的腕关节上激起几秒周期的极限环。
-        cmd = np.clip(self.q + ctl.arm_bias, ctl.kin.lo, ctl.kin.hi)
-        if float(np.abs(ctl.d.ctrl[:ARM_DOF] - cmd).max()) < 1e-3:
-            err = self.q - ctl.d.qpos[:ARM_DOF]
-            err = np.where(np.abs(err) < 2e-4, 0.0, err)   # 死区, 防积分抖动
-            ctl.arm_bias = np.clip(
-                ctl.arm_bias + err * (self.BIAS_RATE * dt * max(nsteps, 1)),
-                -self.BIAS_LIMIT, self.BIAS_LIMIT)
-        ctl.slew_arm(self.q + ctl.arm_bias, nsteps)
-        if ctl.arm_settled(self.q, self.tol, self.rtol, self.q + ctl.arm_bias):
+        # 运动执行统一交给 C2 轨迹: 五次多项式从静止平滑加速到限速、再平滑
+        # 减速到目标, 不再是旧 slew 的“瞬间满速/瞬间刹停”。终点保持并等
+        # 物理关节到位 (关键点), 但不再用恒速逐点追、逐点等 qvel<0.03。
+        if not hasattr(self, "_trajectory"):
+            self._trajectory = ArmTrajectory(
+                [ctl.d.qpos[:ARM_DOF].copy(), self.q],
+                tol=min(0.050, self.tol), vtol=0.03, soft=self.soft)
+        return self._trajectory.tick(ctl, dt, nsteps)
+
+
+class ArmTrajectory(_Step):
+    """C2 连续关节轨迹: 一次走完多个路点，不在中间路点强制停稳.
+
+    与旧实现的区别:
+      * 位置指令不再用恒速 slew 逐点追赶、逐点等 qvel<0.03。旧方式每段都
+        是速度方波，加速度在起停处近似冲激，而且一班要停十几次。
+      * 两端用五次多项式 time scaling (v=a=0)；多个路点用零端斜率的夹持
+        三次样条按关节弧长参数化，再复合同一个五次 time scaling。整条
+        q(t) 在内部路点速度/加速度连续，起终点无加速度突变。
+      * 先按最大关节速度和最大关节加速度预算求最短时长，再下发 q_ref(t)。
+        中间路点只经过、不检查、不等待。
+
+    终点仍是关键点: 参考轨迹走完后保持终点指令，等物理关节跟上再交给
+    下一步 (或由调用方接着做闭环对位)。
+    """
+
+    def __init__(self, knots, speed=None, accel=None, tol=0.035,
+                 vtol=0.03, soft=False):
+        super().__init__(timeout=30.0)
+        self.raw_knots = [np.asarray(q, dtype=float).copy() for q in knots]
+        self.speed = speed
+        self.accel = accel
+        self.tol = tol
+        self.vtol = vtol
+        self.soft = soft
+        self.started = False
+        self.q_final = None
+        self.T = 0.0
+
+    @staticmethod
+    def _quintic(tau):
+        tau = float(np.clip(tau, 0.0, 1.0))
+        s = tau * tau * tau * (10.0 + tau * (-15.0 + 6.0 * tau))
+        ds = 30.0 * tau * tau * (1.0 - tau) * (1.0 - tau)
+        dds = 60.0 * tau * (1.0 - tau) * (1.0 - 2.0 * tau)
+        return s, ds, dds
+
+    def _start(self, ctl):
+        self.started = True
+        self.t0 = ctl.sim_time
+        qs = [np.asarray(ctl.d.qpos[:ARM_DOF], dtype=float).copy()]
+        for q in self.raw_knots:
+            q = np.asarray(q, dtype=float)
+            if float(np.max(np.abs(q - qs[-1]))) > 1e-6:
+                qs.append(q.copy())
+        self.qs = qs
+        self.q_final = qs[-1].copy()
+        if self.speed is None:
+            self.speed = ARM_VEL_CARRY if ctl.held else ARM_VEL
+        if self.accel is None:
+            self.accel = ARM_ACCEL_CARRY if ctl.held else ARM_ACCEL
+        if len(qs) == 1:
+            self.T = 0.0
+            self.mode = "hold"
+            self.timeout = 1.0
+            return
+        if len(qs) == 2:
+            self.mode = "quintic"
+            self.delta = qs[1] - qs[0]
+            maxd = float(np.max(np.abs(self.delta)))
+            # 10t^3-15t^4+6t^5 的 |s'|max=1.875, |s''|max=5.7735
+            self.T = max(ARM_TRAJ_MIN_S, 1.875 * maxd / self.speed,
+                         np.sqrt(5.7735 * maxd / self.accel))
+            self.timeout = self.T + 3.0
+            return
+        # 多路点: q(u) 为零端斜率 C2 夹持样条；u 按关节空间弧长分布。
+        deltas = np.diff(np.asarray(qs), axis=0)
+        seg_dist = np.max(np.abs(deltas), axis=1)
+        cum = np.concatenate(([0.0], np.cumsum(seg_dist)))
+        self.u = cum / cum[-1]
+        n = len(qs)
+        self.h = np.diff(self.u)
+        A = np.zeros((n - 2, n - 2))
+        rhs = np.zeros((n - 2, ARM_DOF))
+        for r, i in enumerate(range(1, n - 1)):
+            hp, hn = self.h[i - 1], self.h[i]
+            if r > 0:
+                A[r, r - 1] = hn
+            A[r, r] = 2.0 * (hp + hn)
+            if r < n - 3:
+                A[r, r + 1] = hp
+            rhs[r] = 3.0 * ((hp / hn) * deltas[i] + (hn / hp) * deltas[i - 1])
+        interior = np.linalg.solve(A, rhs)
+        self.slopes = np.zeros((n, ARM_DOF))
+        self.slopes[1:-1] = interior
+        self.mode = "spline"
+        # 先在单位总时长 T=1 下扫描 q_u/q_uu，直接得到所需最短时长。
+        vcoef = 0.0
+        acoef = 0.0
+        for tau in np.linspace(0.0, 1.0, 401):
+            s, ds, dds = self._quintic(tau)
+            _, qu, quu = self._spline(s)
+            v = np.abs(qu) * ds
+            a = np.abs(quu) * ds * ds + np.abs(qu) * abs(dds)
+            vcoef = max(vcoef, float(np.max(v)))
+            acoef = max(acoef, float(np.max(a)))
+        self.T = max(ARM_TRAJ_MIN_S, vcoef / self.speed,
+                     np.sqrt(acoef / self.accel))
+        self.timeout = self.T + 3.0
+
+    def _spline(self, u):
+        i = int(np.searchsorted(self.u, u, side="right") - 1)
+        i = max(0, min(i, len(self.h) - 1))
+        h = self.h[i]
+        s = (u - self.u[i]) / h
+        s = float(np.clip(s, 0.0, 1.0))
+        s2, s3 = s * s, s * s * s
+        q0, q1 = self.qs[i], self.qs[i + 1]
+        m0, m1 = self.slopes[i], self.slopes[i + 1]
+        q = ((2 * s3 - 3 * s2 + 1) * q0 + (s3 - 2 * s2 + s) * h * m0
+             + (-2 * s3 + 3 * s2) * q1 + (s3 - s2) * h * m1)
+        qu = ((6 * s2 - 6 * s) * q0 + (3 * s2 - 4 * s + 1) * h * m0
+              + (-6 * s2 + 6 * s) * q1 + (3 * s2 - 2 * s) * h * m1) / h
+        quu = ((12 * s - 6) * q0 + (6 * s - 4) * h * m0
+               + (-12 * s + 6) * q1 + (6 * s - 2) * h * m1) / (h * h)
+        return q, qu, quu
+
+    def _reference(self, elapsed):
+        if self.mode == "hold":
+            return self.q_final.copy()
+        if self.T <= 0.0:
+            return self.q_final.copy()
+        tau = float(np.clip(elapsed / self.T, 0.0, 1.0))
+        s, _, _ = self._quintic(tau)
+        if self.mode == "quintic":
+            return self.qs[0] + self.delta * s
+        q, _, _ = self._spline(s)
+        return q
+
+    def tick(self, ctl, dt, nsteps):
+        if not self.started:
+            self._start(ctl)
+        elapsed = ctl.sim_time - self.t0
+        qref = self._reference(elapsed)
+        ctl.d.ctrl[:ARM_DOF] = np.clip(
+            qref + ctl.arm_bias, ctl.kin.lo, ctl.kin.hi)
+        if elapsed < self.T:
+            return False
+        qerr = float(np.max(np.abs(ctl.d.qpos[:ARM_DOF] - self.q_final)))
+        verr = float(np.max(np.abs(ctl.d.qvel[:ARM_DOF])))
+        if qerr <= self.tol and verr <= self.vtol:
             return True
         if self.expired(ctl, dt):
-            qerr = float(np.abs(ctl.d.qpos[:ARM_DOF] - self.q).max())
             if self.soft:
-                log.warning("收尾动作未完全到位 (关节残差 %.3frad), 忽略", qerr)
+                log.warning("连续轨迹终点未完全到位 (关节残差 %.3frad), 忽略", qerr)
                 return True
-            raise MotionError(f"运动超时 (关节残差 {qerr:.3f}rad)")
+            raise MotionError(f"连续轨迹终点超时 (关节残差 {qerr:.3f}rad)")
         return False
 
 
@@ -713,10 +848,11 @@ class GoHome(_Step):
         super().__init__(timeout)
 
     def tick(self, ctl, dt, nsteps):
-        ctl.slew_arm(ctl.park_q, nsteps)
-        if ctl.arm_settled(ctl.park_q, 0.05, 0.10):
-            return True
-        return self.expired(ctl, dt)
+        if not hasattr(self, "_trajectory"):
+            self._trajectory = ArmTrajectory(
+                [ctl.d.qpos[:ARM_DOF].copy(), ctl.park_q.copy()],
+                tol=0.050, vtol=0.03, soft=True)
+        return self._trajectory.tick(ctl, dt, nsteps)
 
 
 class CheckGrasp(_Step):
@@ -1102,40 +1238,19 @@ class Manipulator:
                         timeout: float = 8.0, reach_tol: float = 0.026,
                         soft: bool = False, rtol: float = 0.30,
                         interpolate_joints: bool = True):
-        """沿笛卡尔直线把运动拆成 n 段小位移.
+        """异步解出终点, 然后一条 C2 连续轨迹直达终点 (中间不停车).
 
-        位置执行器只能按关节走, 一次解出终点再让关节插值过去, 手在途中会大幅
-        摆动 (实测从 home 去抓取点时 z 在 0.17~0.36 之间来回荡), 扫到台面上的
-        物体就把它推走。拆成小段后每段只走几毫米, 轨迹基本贴着直线。
-
-        起点在生成器第一次被推进时读取 —— 那时上一段动作已经结束。
+        仍保留历史参数 n/timeout/interpolate_joints 供调用点兼容；具体
+        时长由 ArmTrajectory 按当前负载对应的速度和加速度预算计算。
         """
         p_end, q_end = target_fn()
-        p0 = self.d.xpos[self.kin.hand].copy()
-        if not interpolate_joints:
-            for k in range(1, n + 1):
-                p_k = p0 + (np.asarray(p_end) - p0) * (k / n)
-                yield MoveArm(lambda p=p_k, q=q_end: (p, q),
-                              tol=tol, timeout=timeout, reach_tol=reach_tol,
-                              rtol=rtol, soft=soft)
-            return
-        # 官方 native 运行时把运动插值和物理放在同一条实时时间线；我们的
-        # 六个关节位置执行器本身就会按 ARM_VEL 对 q 指令做限速插值。原先每个
-        # 毫米级航点都重新全局 IK 一次, 一次抓取 35 个航点要阻塞十余秒。
-        # 一条笛卡尔直线只解终点一次, 再用同一构型分支的关节空间直线细分,
-        # 既保证 n 段缓启动/小步跟踪, 又把 IK 次数从 n 次降到 1 次。
-        # 终点逆解同样异步完成: 只规划、不驱动机械臂; 求解期间物理照常步进。
         planner = MoveArm(lambda: (p_end, q_end), timeout=timeout,
                           reach_tol=reach_tol, rtol=rtol, soft=soft, plan_only=True)
         yield planner
         q_end = planner.q
         q0 = self.d.qpos[:ARM_DOF].copy()
-        for k in range(1, n + 1):
-            p_k = p0 + (np.asarray(p_end) - p0) * (k / n)
-            yield MoveArm(lambda p=p_k, q=q_end: (p, q),
-                          tol=tol, timeout=timeout, reach_tol=reach_tol,
-                          rtol=rtol, soft=soft,
-                          preset_q=q0 + (q_end - q0) * (k / n))
+        yield ArmTrajectory([q0, q_end], tol=max(0.022, min(0.050, tol)),
+                            vtol=0.03, soft=soft)
 
     def _pin_wrist(self, obj: str):
         """原地把腕部转到平抓朝向 (对应真机 arm.pin_wrist_in_place()).
@@ -1205,21 +1320,22 @@ class Manipulator:
         align_joint_tol = 0.020 if obj == "task_blue_cylinder" else 0.022
         yield from self._pin_wrist(obj)
         yield SetHand(HAND_OPEN, settle=0.3)
-        yield from self._cartesian_move(
+        # 接近点与抓取点分别异步逆解, 再用一条多节点 C2 轨迹连续通过两处:
+        # 到物体上方时不刹停, 以剩余速度平滑进入垂直下探, 最后才在关键点
+        # 抓取位停稳做闭环对位。此前先停下做一轮高位对位(最多十余轮), 再
+        # 重新起步下降, 是抓取过程“一顿一顿”的主要来源; C2 轨迹到点精度
+        # 已由连续时间积分保证, 低位再用一次闭环校正即可。
+        q_before = self.d.qpos[:ARM_DOF].copy()
+        approach = MoveArm(
             lambda: self.kin.hand_for_object(self.object_pos(obj), lift=APPROACH_LIFT, obj=obj),
-            n=6, tol=0.050, timeout=8, reach_tol=0.022, rtol=0.15, soft=True)
-        # 先在物体上方把张开的掌心闭环对准 XY 和高度, 再下降。此前只有降到
-        # 底后才对位: 若 6 段接近路径在末端偏了 1cm, 手掌会在下降途中直接
-        # 碰到物体并把它推倒, 后面再对准已经来不及。
-        yield from self._align_hand(
-            lambda: self.kin.hand_for_object(self.object_pos(obj), lift=APPROACH_LIFT, obj=obj),
-            joint_tol=align_joint_tol, max_residual=0.014)
-        yield from self._cartesian_move(
+            timeout=8, reach_tol=0.022, rtol=0.15, soft=True, plan_only=True)
+        yield approach
+        descent = MoveArm(
             lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj),
-            # 下探段位置优先: 腕部靠近工位边缘时姿态残差偶尔到 0.13rad, 原 0.12
-            # 会假报不可达; 后续 _align_hand 的闭环精修会再收敛姿态 (实测 16:15
-            # 实时回归位置误差仅 6mm 却卡在 0.13rad)。
-            n=8, tol=0.035, timeout=8, reach_tol=0.018, rtol=0.18, soft=True)
+            timeout=8, reach_tol=0.018, rtol=0.18, soft=True, plan_only=True)
+        yield descent
+        yield ArmTrajectory([q_before, approach.q, descent.q],
+                            tol=0.035, vtol=0.03, soft=True)
         yield from self._align_hand(
             lambda: self.kin.hand_for_object(self.object_pos(obj), obj=obj),
             joint_tol=align_joint_tol)
@@ -1285,19 +1401,19 @@ class Manipulator:
         # 旧 timeout=6 会在第一段航点只走了一小半时误判"运动超时"并丢任务。
         # 圆柱与方块的抓取几何不同: 圆柱体在松手瞬间更容易被指尖带偏滚动,
         # 放置段仍逐航点求 IK 让手沿标定笛卡尔直线缓慢下降。
-        place_interp = obj != "task_blue_cylinder"
-        yield from self._cartesian_move(
+        # 搬运到放置区上方与下压落位同样串成一条连续 C2 轨迹, 中间悬停点
+        # 不刹停; 到达落位这个关键点后再闭环微调、松手。
+        q_before = self.d.qpos[:ARM_DOF].copy()
+        above = MoveArm(
             lambda: self.kin.hand_for_object(self.place_pos[place], lift=PLACE_LIFT, obj=obj),
-            n=5, tol=0.050, timeout=25, reach_tol=0.090,
-            interpolate_joints=place_interp)
-        # 下压段容差放宽: 落点精度由后面的闭环对位保证 (见 _align_pose),
-        # 手臂在台面外侧本就接近可达边界, 卡 2cm 会让整个放置判失败
-        yield from self._cartesian_move(
-            # 下压段关节容差放宽: 落点精度交给后面的闭环对位 (soft), 腕部 j5
-            # 只有 kp=10, 硬卡 0.014rad 会在贴着台面时卡住超时
+            timeout=25, reach_tol=0.090, rtol=0.25, soft=True, plan_only=True)
+        yield above
+        lower = MoveArm(
             lambda: self.kin.hand_for_object(self._place_target(place, obj), obj=obj),
-            n=3, tol=0.050, timeout=20, reach_tol=0.090,
-            interpolate_joints=place_interp)
+            timeout=20, reach_tol=0.090, rtol=0.25, soft=True, plan_only=True)
+        yield lower
+        yield ArmTrajectory([q_before, above.q, lower.q],
+                            tol=0.045, vtol=0.03, soft=True)
         for _ in range(8):
             # 闭环对位是"锦上添花": 腕部 j5 只有 kp=10, 贴近关节限位时稳态残差
             # 能到 0.04rad 拉不下来。此时落点通常已经很好, 差一点不该判任务失败
