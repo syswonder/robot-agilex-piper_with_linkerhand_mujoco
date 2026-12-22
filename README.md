@@ -236,6 +236,14 @@ URDF 使用 `package://` 引用网格 (robot_state_publisher 只需运动学, �
 - 完整参考包克隆 (GitHub 网络) 失败过一次, 关键文件已存于本地 `reference/`（该目录
   未随仓库分发，见 [`UPSTREAM.md`](UPSTREAM.md)）
 
+## 实测视频与复测材料（2026-12-18）
+
+- [WebGL 实时刷新率修复版全栈实录](deliverables/agilex_piper_linkerhand_mujoco_web_fps_fix_20261218.mp4)：官方 Client 与 WebGL 视图同屏单次连续录制；同一会话依次输入「抓取红色方块」「放到右边」，HUD 抽检界面刷新 55–60 fps、最终帧 60 fps；H.264，1920×1040，96.12 s。
+- [实录最终帧](deliverables/web_fps60_final_frame.png)
+- [实时刷新率修复与全栈复测报告](deliverables/Web实时刷新率修复复测_20261218.md)：旧口径问题、二进制状态接口、独立计时结果与回归口径。
+
+> 更早的 `deliverables/Robonix_v1.2_agilex.piper_linkerhand_mujoco_20261216.mp4` 是历史现场记录，未纳入版本管理；复测请以本节修复版成片和报告为准。
+
 ## 许可与来源
 
 - 本项目自身代码：**MulanPSL-2.0**，见 [`LICENSE`](LICENSE)。
