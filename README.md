@@ -238,6 +238,10 @@ URDF 使用 `package://` 引用网格 (robot_state_publisher 只需运动学, �
 
 ## 实测视频与复测材料（2026-12-18）
 
+![修复版全栈实录动图预览：抓取、搬运、放置阶段 4× 快放](deliverables/web_fps60_preview_4x.gif)
+
+> GitHub README 不会把仓库内的 MP4 直接渲染成内嵌播放器，因此上面用 GIF 动图提供可直接观看的预览（抓取→搬运→放置，取自真实成片的 4× 快放，15.76 s）；完整原速、原画质视频请点击下方 MP4 链接。
+
 - [WebGL 实时刷新率修复版全栈实录](deliverables/agilex_piper_linkerhand_mujoco_web_fps_fix_20261218.mp4)：官方 Client 与 WebGL 视图同屏单次连续录制；同一会话依次输入「抓取红色方块」「放到右边」，HUD 抽检界面刷新 55–60 fps、最终帧 60 fps；H.264，1920×1040，96.12 s。
 - [实录最终帧](deliverables/web_fps60_final_frame.png)
 - [实时刷新率修复与全栈复测报告](deliverables/Web实时刷新率修复复测_20261218.md)：旧口径问题、二进制状态接口、独立计时结果与回归口径。
