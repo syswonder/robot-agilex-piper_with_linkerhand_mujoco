@@ -96,7 +96,7 @@
 docker run -d --name robonix_ros_wyh --net host --ipc host \
   --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/workspace/mujoco" \
-  robonix-ros:humble-wyh sleep infinity
+  robonix-ros:humble sleep infinity
 ```
 
 可选的纯 UDP 方案是在宿主和容器同时设置 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` 与同一份禁用 SHM 的 `FASTRTPS_DEFAULT_PROFILES_FILE`（DDS 传输走 loopback）；本仓库默认并已验证的是上面的 `--ipc host` 方案。仅加 `--ipc host` 但仍以 root 运行、未修 `HOME` 同样不行。
@@ -251,12 +251,13 @@ URDF 使用 `package://` 引用网格 (robot_state_publisher 只需运动学, �
 - **抓持是真实的手指摩擦夹持，没有吸附或约束兜底**: 指关节位置伺服合拢时被物体挡住、
   停在半路压出法向力，靠摩擦把物体提起来；物理解算与碰撞检测全程开启，抓不住就是真失败。
   判定阈值（接触点数、法向力、抬起跟随）见 CAPABILITY.md 的"抓取是怎么实现的"。
-- **容器重建流程**: 镜像 `robonix-ros:humble-wyh` 已含全部依赖 (commit 持久化)，
-  重建时必须保留通信参数（也是本仓库 `ros/run_bridge.sh` 的启动预检项）:
+- **容器重建流程**: 镜像统一使用 `robonix-ros:humble`（提供 ROS 2 Humble）。
+  `ros/run_bridge.sh` 首次运行时会安装 bridge 的 Python 依赖并 `docker commit` 回该镜像标签，
+  使重建后的容器无需重复安装。重建时必须保留通信参数（也是启动预检项）:
   `docker run -d --name robonix_ros_wyh --net host --ipc host \
   --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/workspace/mujoco" -v <robonix 源码路径>/pylib:/robonix/pylib:ro \
-  robonix-ros:humble-wyh sleep infinity`
+  robonix-ros:humble sleep infinity`
 - **`/sim/task_objects` 是实时 JSON 数组**: `piper_linker_sim/bridge_client.py` 从
   `Manipulator.scene_objects()` 读取 3 个任务物体的 `name/label/color/shape/position/quaternion/
   size_m/on_table/grasped/geom_type` 并每帧透传；可与 `GET :8010/objects` 对照。

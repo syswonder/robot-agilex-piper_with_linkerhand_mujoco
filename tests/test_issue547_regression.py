@@ -93,6 +93,14 @@ class Issue547Regression(unittest.TestCase):
         self.assertIn("--ipc host", readme)
         self.assertIn('-e HOME=/tmp', readme)
         self.assertIn("task_objects", readme)
+        # 统一使用上游通用 Humble 镜像标签，不再引用旧的本机定制标签。
+        self.assertIn("robonix-ros:humble sleep infinity", launcher)
+        self.assertNotIn("robonix-ros:humble-wyh", launcher)
+        self.assertIn("robonix-ros:humble sleep infinity", readme)
+        self.assertNotIn("robonix-ros:humble-wyh", readme)
+        start = (ROOT / "start.sh").read_text(encoding="utf-8")
+        self.assertIn("robonix-ros:humble sleep infinity", start)
+        self.assertNotIn("robonix-ros:humble-wyh", start)
 
 
 if __name__ == "__main__":

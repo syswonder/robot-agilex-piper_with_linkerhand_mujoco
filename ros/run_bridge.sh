@@ -41,7 +41,7 @@ if [[ "$IPC_MODE" != "host" || "$CONT_UID" != "$HOST_UID" || "$CONT_GID" != "$HO
   docker rm -f $CONTAINER
   docker run -d --name $CONTAINER --net host --ipc host \\
     --user "$HOST_UID:$HOST_GID" -e HOME=/tmp \\
-    -v "$DEPLOY_DIR:/workspace/mujoco" robonix-ros:humble-wyh sleep infinity
+    -v "$DEPLOY_DIR:/workspace/mujoco" robonix-ros:humble sleep infinity
 若镜像内已有其它挂载/配置, 请保留原命令并补上 --ipc host、--user 与 -e HOME.
 EOF
     exit 1
@@ -58,7 +58,7 @@ if ! docker exec "$CONTAINER" python3 -c "import websockets, grpc" 2>/dev/null; 
     docker exec "$CONTAINER" python3 -m pip install -q --no-cache-dir \
         -i https://pypi.tuna.tsinghua.edu.cn/simple 'websockets>=13' 'grpcio' 'protobuf' 'fastmcp<4'
     # 持久化到镜像, 容器重建不丢
-    docker commit "$CONTAINER" robonix-ros:humble-wyh >/dev/null && echo "[bridge] committed to robonix-ros:humble-wyh"
+    docker commit "$CONTAINER" robonix-ros:humble >/dev/null && echo "[bridge] committed to robonix-ros:humble"
 fi
 if ! docker exec "$CONTAINER" bash -c 'source /opt/ros/humble/setup.bash && ros2 pkg prefix robot_state_publisher' >/dev/null 2>&1; then
     echo "[bridge] installing ros-humble-robot-state-publisher ..."

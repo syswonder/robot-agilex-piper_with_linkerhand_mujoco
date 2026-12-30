@@ -13,7 +13,8 @@
 ## 回归环境
 
 - 主机：`nvidia`，UID:GID `1000:1000`，ROS 2 Humble；原生仿真使用仓库 `.venv/bin/python`，测试端口 `18010`、WebSocket `8775/8776`、`ROS_DOMAIN_ID=77`、`RMW_IMPLEMENTATION=rmw_fastrtps_cpp`。
-- 容器：本机**没有**文档默认镜像 `robonix-ros:humble-wyh`，因此容器回归使用同机已有 `robonix-nx-minimal:rollback-c95ae5e0`（同样是 Humble、带 `robot_state_publisher`）作为运行替身。为补偿替身与正式镜像的依赖位置差异，仅本次测试给容器额外设置 `PYTHONPATH=/home/nvidia/.local/lib/python3.10/site-packages`；这不是产品代码要求。正式镜像仍按 README 的 `robonix-ros:humble-wyh` 创建。
+- 容器：本次回归时，文档仍引用旧的本机定制标签 `robonix-ros:humble-wyh`，而本机没有该镜像；因此实际容器回归使用同机已有 `robonix-nx-minimal:rollback-c95ae5e0`（同样是 Humble、带 `robot_state_publisher`）作为运行替身。为补偿替身与正式镜像的依赖位置差异，仅本次测试给容器额外设置 `PYTHONPATH=/home/nvidia/.local/lib/python3.10/site-packages`；这不是产品代码要求。
+- 镜像名后续处理：仓库的启动脚本与文档已统一改为上游通用标签 `robonix-ros:humble`。**本次容器回归没有实际拉取或启动标准 `robonix-ros:humble` 镜像**；上面的容器结果来自 Humble 替身镜像。在具备标准镜像的机器上首次运行时，仍需按 README 创建容器，并确认依赖安装与 `docker commit` 成功。
 
 ## 回归结果
 

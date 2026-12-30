@@ -39,7 +39,7 @@ if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
   bash "$DEPLOY_DIR/ros/run_bridge.sh"
 else
   echo "[start] ERROR: container $CONTAINER not running — start it first:" >&2
-  echo "  docker run -d --name $CONTAINER --net host --ipc host --user \"$(id -u):$(id -g)\" -e HOME=/tmp -v \"$DEPLOY_DIR:/workspace/mujoco\" robonix-ros:humble-wyh sleep infinity" >&2
+  echo "  docker run -d --name $CONTAINER --net host --ipc host --user \"$(id -u):$(id -g)\" -e HOME=/tmp -v \"$DEPLOY_DIR:/workspace/mujoco\" robonix-ros:humble sleep infinity" >&2
   echo "  （--ipc host、宿主同 UID:GID、可写 HOME 缺一不可；详见 README 的 Docker 启动前提）" >&2
   exit 1
 fi
