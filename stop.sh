@@ -5,7 +5,7 @@ set -euo pipefail
 
 DEPLOY_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-CONTAINER="${CONTAINER:-robonix_ros_wyh}"
+CONTAINER="${CONTAINER:-robonix-ros-humble}"
 
 cd "$DEPLOY_DIR"
 rbnx shutdown -f robonix_manifest.yaml || true

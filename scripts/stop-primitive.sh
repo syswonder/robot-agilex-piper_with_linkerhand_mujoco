@@ -6,7 +6,7 @@ set -euo pipefail
 
 DEFAULT_PROVIDER="${1:?default provider id required}"
 PROVIDER="${RBNX_INSTANCE_NAME:-$DEFAULT_PROVIDER}"
-CT="${ROBONIX_SIM_CONTAINER:-robonix_ros_wyh}"
+CT="${ROBONIX_SIM_CONTAINER:-robonix-ros-humble}"
 
 # 本机（无 Docker）回退：终止原生启动的同一 primitive 进程。
 if ! command -v docker >/dev/null 2>&1 || ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CT"; then

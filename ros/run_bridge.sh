@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MulanPSL-2.0
-# 在 robonix_ros_wyh 容器内启动 ROS 2 侧: bridge + robot_state_publisher.
+# 在 robonix-ros-humble 容器内启动 ROS 2 侧: bridge + robot_state_publisher.
 #
 # 用法 (宿主机): bash ros/run_bridge.sh [--setup-only]
+# 首次运行: 以容器内 root 安装 Python/ROS 依赖，再 docker commit 回镜像；
+#           运行 bridge/RSP 时仍使用容器创建时的宿主同 UID:GID 用户。
 #
 # 隔离: ROS_DOMAIN_ID=23 (避开本机其他人的 robonix 容器), rmw fastrtps.
 # TF: robot_state_publisher 消费 /joint_states + urdf/piper_linker_o6_right.urdf,
@@ -10,7 +12,7 @@
 set -euo pipefail
 
 DEPLOY_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-CONTAINER="${CONTAINER:-robonix_ros_wyh}"
+CONTAINER="${CONTAINER:-robonix-ros-humble}"
 DOMAIN="${ROS_DOMAIN_ID:-23}"
 # 8765/8766 被本机其它 robonix 项目的 bridge 占用, 默认挪到 8775/8776
 WS_PORT="${BRIDGE_WS_PORT:-8775}"
@@ -51,18 +53,18 @@ fi
 if ! docker exec "$CONTAINER" python3 -c "import websockets, grpc" 2>/dev/null; then
     if ! docker exec "$CONTAINER" python3 -m pip --version >/dev/null 2>&1; then
         echo "[bridge] installing python3-pip in $CONTAINER ..."
-        docker exec "$CONTAINER" bash -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip && rm -rf /var/lib/apt/lists/*'
+        docker exec -u 0 "$CONTAINER" bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-pip && rm -rf /var/lib/apt/lists/*'
     fi
     echo "[bridge] installing websockets/grpcio/protobuf/fastmcp in $CONTAINER ..."
     # grpcio+protobuf: robonix_api provider 引导必需; fastmcp: MCP 工具注册
-    docker exec "$CONTAINER" python3 -m pip install -q --no-cache-dir \
+    docker exec -u 0 "$CONTAINER" python3 -m pip install -q --no-cache-dir \
         -i https://pypi.tuna.tsinghua.edu.cn/simple 'websockets>=13' 'grpcio' 'protobuf' 'fastmcp<4'
     # 持久化到镜像, 容器重建不丢
     docker commit "$CONTAINER" robonix-ros:humble >/dev/null && echo "[bridge] committed to robonix-ros:humble"
 fi
 if ! docker exec "$CONTAINER" bash -c 'source /opt/ros/humble/setup.bash && ros2 pkg prefix robot_state_publisher' >/dev/null 2>&1; then
     echo "[bridge] installing ros-humble-robot-state-publisher ..."
-    docker exec "$CONTAINER" bash -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends ros-humble-robot-state-publisher && rm -rf /var/lib/apt/lists/*'
+    docker exec -u 0 "$CONTAINER" bash -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ros-humble-robot-state-publisher && rm -rf /var/lib/apt/lists/*'
 fi
 [[ "${1:-}" == "--setup-only" ]] && { echo "[bridge] setup done"; exit 0; }
 

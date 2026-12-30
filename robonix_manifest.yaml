@@ -35,7 +35,7 @@ catalog:
 env:
   ROS_DOMAIN_ID: "23"                    # 隔离本机其他 robonix 实例
   RMW_IMPLEMENTATION: rmw_fastrtps_cpp
-  ROBONIX_SIM_CONTAINER: robonix_ros_wyh # primitive 进程的目标容器
+  ROBONIX_SIM_CONTAINER: robonix-ros-humble # primitive 进程的目标容器
 
 system:
   atlas:
@@ -55,7 +55,7 @@ system:
     listen: 127.0.0.1:50091               # 身体模型服务 (本机)
     robot_yaml: ${ROBONIX_DEPLOY_DIR}/soma.yaml
 
-# ROS 2 原语: 在 robonix_ros_wyh 容器内运行, 通过 bridge 的 ROS topic 驱动仿真.
+# ROS 2 原语: 在 robonix-ros-humble 容器内运行, 通过 bridge 的 ROS topic 驱动仿真.
 # (skill piper_linker 保留为 HTTP 直驱备份, 二者不冲突)
 primitive:
   - name: piper_linker_arm

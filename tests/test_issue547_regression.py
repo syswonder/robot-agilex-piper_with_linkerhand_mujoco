@@ -101,6 +101,41 @@ class Issue547Regression(unittest.TestCase):
         start = (ROOT / "start.sh").read_text(encoding="utf-8")
         self.assertIn("robonix-ros:humble sleep infinity", start)
         self.assertNotIn("robonix-ros:humble-wyh", start)
+        # 容器名统一为上游标准名；首装依赖在容器内临时提权为 root，
+        # 但 bridge/RSP 仍在同宿主 UID:GID + 可写 HOME 下运行。
+        for rel in (
+            "start.sh", "stop.sh", "ros/run_bridge.sh",
+            "scripts/start-primitive.sh", "scripts/stop-primitive.sh",
+            "robonix_manifest.yaml",
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("robonix-ros-humble", text, rel)
+            self.assertNotIn("robonix_ros_wyh", text, rel)
+        self.assertIn('docker exec -u 0 "$CONTAINER"', launcher)
+        self.assertIn("python3 -m pip install", launcher)
+
+    def test_async_skill_companions_use_unique_mcp_aliases(self) -> None:
+        """robonix-api>=1.1.0 拒绝重复 MCP leaf；pick/place 的异步 companion 要走 aliases。"""
+        source = (ROOT / "skills" / "piper_linker" / "piper_linker" / "main.py").read_text(
+            encoding="utf-8"
+        )
+        for companion in ("status", "cancel"):
+            self.assertIn(
+                f'aliases=("robonix/skill/manipulation/place_object/{companion}",)',
+                source,
+            )
+            self.assertEqual(
+                source.count(f'@skill.mcp("robonix/skill/manipulation/place_object/{companion}")'),
+                0,
+            )
+            self.assertEqual(
+                source.count(f'@skill.mcp("robonix/skill/manipulation/pick_object/{companion}")'),
+                0,
+            )
+            self.assertIn(
+                f'"robonix/skill/manipulation/pick_object/{companion}"',
+                source,
+            )
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 # 一键启动 Piper + LinkerHand MuJoCo 仿真部署
 #
 # 三个生命周期 (对应接入指南"启动与依赖隔离"):
-#   1. ROS 2 侧: robonix_ros_wyh 容器里的 bridge_node + robot_state_publisher
+#   1. ROS 2 侧: robonix-ros-humble 容器里的 bridge_node + robot_state_publisher
 #   2. 仿真服务: piper_linker_sim/server.py (连 bridge, PID 记录到 .sim.pid)
 #   3. Robonix:  rbnx boot
 #
@@ -19,7 +19,7 @@ SIM_PORT="${SIM_PORT:-8010}"
 SIM_URL="${SIM_URL:-http://127.0.0.1:$SIM_PORT}"
 BRIDGE_WS_URL="${BRIDGE_WS_URL:-ws://127.0.0.1:8775}"
 BRIDGE_HEALTH_URL="${BRIDGE_HEALTH_URL:-http://127.0.0.1:8776}"
-CONTAINER="${CONTAINER:-robonix_ros_wyh}"
+CONTAINER="${CONTAINER:-robonix-ros-humble}"
 SIM_PID_FILE="$DEPLOY_DIR/.sim.pid"
 SIM_LOG="$DEPLOY_DIR/sim.log"
 

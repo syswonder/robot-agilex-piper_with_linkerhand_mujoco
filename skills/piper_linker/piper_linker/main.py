@@ -215,17 +215,23 @@ def pick_object(req: PickObject_Request) -> PickObject_Response:
                                message=str(data.get("message", "")))
 
 
-# status / cancel 的 MCP 工具名是 contract_id 的最后一段 ("status"/"cancel"),
-# 一个 provider 里只能有一种。pick 与 place 各注册一份是想让能力语义完整
-# (executor 靠 <id>/status + <id>/cancel 判定异步), 而两者的实现完全一样 ——
-# 任务号在仿真侧是全局的, 所以即使 FastMCP 以工具名去重, 行为也一致。
-@skill.mcp("robonix/skill/manipulation/pick_object/status")
-def pick_object_status(req: GetTaskStatus_Request) -> GetTaskStatus_Response:
+# status / cancel 的 MCP 工具名是 contract_id 的最后一段 ("status"/"cancel")。
+# executor 靠 <id>/status + <id>/cancel 判定异步，pick 与 place 都需要声明；
+# 两者实现相同（任务号在仿真侧全局），因此用同 leaf 的官方 alias 只注册一次工具，
+# 避免 robonix-api 1.1.0 起对同名 MCP 注册直接报冲突。
+@skill.mcp(
+    "robonix/skill/manipulation/pick_object/status",
+    aliases=("robonix/skill/manipulation/place_object/status",),
+)
+def task_status(req: GetTaskStatus_Request) -> GetTaskStatus_Response:
     return _status(_run_id_of(req))
 
 
-@skill.mcp("robonix/skill/manipulation/pick_object/cancel")
-def pick_object_cancel(req: CancelTask_Request) -> CancelTask_Response:
+@skill.mcp(
+    "robonix/skill/manipulation/pick_object/cancel",
+    aliases=("robonix/skill/manipulation/place_object/cancel",),
+)
+def task_cancel(req: CancelTask_Request) -> CancelTask_Response:
     return _cancel()
 
 
@@ -245,16 +251,6 @@ def place_object(req: PlaceObject_Request) -> PlaceObject_Response:
     return PlaceObject_Response(accepted=bool(data.get("accepted")),
                                 run_id=str(data.get("run_id", "")),
                                 message=str(data.get("message", "")))
-
-
-@skill.mcp("robonix/skill/manipulation/place_object/status")
-def place_object_status(req: GetTaskStatus_Request) -> GetTaskStatus_Response:
-    return _status(_run_id_of(req))
-
-
-@skill.mcp("robonix/skill/manipulation/place_object/cancel")
-def place_object_cancel(req: CancelTask_Request) -> CancelTask_Response:
-    return _cancel()
 
 
 def _status(run_id: str) -> GetTaskStatus_Response:

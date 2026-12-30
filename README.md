@@ -15,7 +15,7 @@
                      │  └── /objects /camera/<n>/frame.jpg /manipulation/*
                      │ WebSocket 客户端 (bridge_client.py, 30Hz state)
                      ▼ ws://127.0.0.1:8775  (8765 被本机其它项目占用)
-   robonix_ros_wyh 容器 (ROS 2 Humble, ROS_DOMAIN_ID=23)
+   robonix-ros-humble 容器 (ROS 2 Humble, ROS_DOMAIN_ID=23)
    ├── bridge_node.py      sim/bridge_node.py → /joint_states /arm/end_pose /clock
    │                        /arm/joint_command /arm/pos_command /sim/reset
    │                        /sim/task_objects
@@ -93,11 +93,14 @@
 容器 **不能只加 `--net host`**。FastDDS 默认用 SHM 传数据；必须同时让容器共享宿主 IPC namespace，并让容器进程与宿主使用同一 UID:GID、拥有可写 `HOME`（`--user` 不会自动设置 `HOME`，建议 `-e HOME=/tmp`）。首次启动前用下面的命令创建容器（已存在但参数不对时，`ros/run_bridge.sh` 会拒绝启动并提示完整重建命令）：
 
 ```bash
-docker run -d --name robonix_ros_wyh --net host --ipc host \
+docker run -d --name robonix-ros-humble --net host --ipc host \
   --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/workspace/mujoco" \
+  -v "<robonix 源码路径>/pylib:/robonix/pylib:ro" \
   robonix-ros:humble sleep infinity
 ```
+
+镜像统一使用 `/robonix-ros:humble`（ROS 2 Humble）。若环境未预置同名 arm64 镜像，可先确保本机有上游官方 `ros:humble-ros-base`，再执行 `docker tag ros:humble-ros-base robonix-ros:humble`；首次 `bash ros/run_bridge.sh` 会以容器内临时 root 安装 bridge 所需的 `python3-pip/robot_state_publisher/websockets/grpcio/protobuf/fastmcp` 并 `docker commit` 固化为本地 `robonix-ros:humble`。实际 bridge/RSP 始终回到上面配置的非 root UID:GID 运行（`docker exec -u 0` 只用于首装依赖）。本机 arm64 的本地验证记录见 [标准镜像回归报告](docs/standard_image_regression_20261230.md)。
 
 可选的纯 UDP 方案是在宿主和容器同时设置 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` 与同一份禁用 SHM 的 `FASTRTPS_DEFAULT_PROFILES_FILE`（DDS 传输走 loopback）；本仓库默认并已验证的是上面的 `--ipc host` 方案。仅加 `--ipc host` 但仍以 root 运行、未修 `HOME` 同样不行。
 
@@ -156,10 +159,10 @@ curl http://127.0.0.1:8010/camera/table_cam/info   # 内参 K + 外参
 
 ```bash
 # 容器内查看话题
-docker exec robonix_ros_wyh bash -c 'source /opt/ros/humble/setup.bash && \
+docker exec robonix-ros-humble bash -c 'source /opt/ros/humble/setup.bash && \
   export ROS_DOMAIN_ID=23 && ros2 topic list'
 # 下发关节命令 (12 驱动关节按名映射, 联动关节自动跟随)
-docker exec robonix_ros_wyh bash -c 'source /opt/ros/humble/setup.bash && \
+docker exec robonix-ros-humble bash -c 'source /opt/ros/humble/setup.bash && \
   export ROS_DOMAIN_ID=23 && ros2 topic pub --rate 20 /arm/joint_command \
   sensor_msgs/msg/JointState "{name: [joint2, rh_index_mcp_pitch], position: [2.4, 1.2]}"'
 ```
@@ -254,7 +257,7 @@ URDF 使用 `package://` 引用网格 (robot_state_publisher 只需运动学, �
 - **容器重建流程**: 镜像统一使用 `robonix-ros:humble`（提供 ROS 2 Humble）。
   `ros/run_bridge.sh` 首次运行时会安装 bridge 的 Python 依赖并 `docker commit` 回该镜像标签，
   使重建后的容器无需重复安装。重建时必须保留通信参数（也是启动预检项）:
-  `docker run -d --name robonix_ros_wyh --net host --ipc host \
+  `docker run -d --name robonix-ros-humble --net host --ipc host \
   --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/workspace/mujoco" -v <robonix 源码路径>/pylib:/robonix/pylib:ro \
   robonix-ros:humble sleep infinity`

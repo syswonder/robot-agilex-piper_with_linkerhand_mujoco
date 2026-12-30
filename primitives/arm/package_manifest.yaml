@@ -2,7 +2,7 @@
 #
 # 参考: reference/primitives/arm (syswonder 参考包), 差异:
 #   - 本体是 17 关节臂+灵巧手 (无夹爪 gripper 通道)
-#   - 进程跑在 robonix_ros_wyh 容器内 (见 scripts/start-primitive.sh)
+#   - 进程跑在 robonix-ros-humble 容器内 (见 scripts/start-primitive.sh)
 manifestVersion: 1
 
 package:

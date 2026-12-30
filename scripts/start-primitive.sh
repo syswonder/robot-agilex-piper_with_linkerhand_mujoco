@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MulanPSL-2.0
-# 在 robonix_ros_wyh 容器内启动 primitive 进程.
+# 在 robonix-ros-humble 容器内启动 primitive 进程.
 #
 # 参考: reference/scripts/start-primitive.sh, 差异:
-#   - 容器名默认 robonix_ros_wyh
+#   - 容器名默认 robonix-ros-humble
 #   - 部署根在容器内 /workspace/mujoco (仓库根挂载点)
 #   - 额外注入 ROS_DOMAIN_ID 隔离
 set -euo pipefail
@@ -12,7 +12,7 @@ MODULE="${2:?python module required}"
 DEFAULT_PROVIDER="${3:?default provider id required}"
 PROVIDER="${RBNX_INSTANCE_NAME:-$DEFAULT_PROVIDER}"
 
-CT="${ROBONIX_SIM_CONTAINER:-robonix_ros_wyh}"
+CT="${ROBONIX_SIM_CONTAINER:-robonix-ros-humble}"
 IN_ROOT="${ROBONIX_SIM_IN_ROOT:-/workspace/mujoco}"
 
 # 本机（无 Docker）回退：直接在宿主 ROS 2 环境中原生启动同一 primitive 模块。
