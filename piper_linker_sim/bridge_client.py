@@ -32,9 +32,11 @@ STATE_HZ = 30.0
 
 
 class BridgeClient:
-    def __init__(self, model, data, lock, reset_fn, url: str) -> None:
+    def __init__(self, model, data, lock, reset_fn, url: str,
+                 objects_fn=None) -> None:
         self.model, self.data, self.lock, self.reset_fn = model, data, lock, reset_fn
         self.url = url
+        self.objects_fn = objects_fn
         self.thread: threading.Thread | None = None
 
         # JointState 只发布机器人自身的铰接/滑动关节 (6 臂 + 11 手, 含联动)。
@@ -64,6 +66,10 @@ class BridgeClient:
     # ── 状态帧 ────────────────────────────────────────────────────────────────
     def build_state(self) -> dict:
         with self.lock:
+            # scene_objects() 读取同一把锁保护下的 MuJoCo data，含实时位置、
+            # 是否在台面及是否被抓起；不能再用空列表占位，否则 ROS 侧
+            # /sim/task_objects 永远是 []。
+            objects = self.objects_fn() if self.objects_fn is not None else []
             return {
                 "type": "state",
                 "simulationTime": float(self.data.time),
@@ -83,7 +89,7 @@ class BridgeClient:
                             "quaternion": [float(q) for q in self.data.xquat[self.eef_bid]],
                         },
                     },
-                    "objects": [],
+                    "objects": objects,
                 },
             }
 
@@ -161,7 +167,7 @@ class BridgeClient:
         log.info("bridge client thread started (%s @ %.0fHz)", self.url, STATE_HZ)
 
 
-def start(model, data, lock, reset_fn, url: str) -> BridgeClient:
-    client = BridgeClient(model, data, lock, reset_fn, url)
+def start(model, data, lock, reset_fn, url: str, objects_fn=None) -> BridgeClient:
+    client = BridgeClient(model, data, lock, reset_fn, url, objects_fn=objects_fn)
     client.start()
     return client

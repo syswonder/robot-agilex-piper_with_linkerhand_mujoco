@@ -88,6 +88,19 @@
 
 ## 使用
 
+### Docker 容器前提（ROS 2 跨宿主通信必读）
+
+容器 **不能只加 `--net host`**。FastDDS 默认用 SHM 传数据；必须同时让容器共享宿主 IPC namespace，并让容器进程与宿主使用同一 UID:GID、拥有可写 `HOME`（`--user` 不会自动设置 `HOME`，建议 `-e HOME=/tmp`）。首次启动前用下面的命令创建容器（已存在但参数不对时，`ros/run_bridge.sh` 会拒绝启动并提示完整重建命令）：
+
+```bash
+docker run -d --name robonix_ros_wyh --net host --ipc host \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/workspace/mujoco" \
+  robonix-ros:humble-wyh sleep infinity
+```
+
+可选的纯 UDP 方案是在宿主和容器同时设置 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` 与同一份禁用 SHM 的 `FASTRTPS_DEFAULT_PROFILES_FILE`（DDS 传输走 loopback）；本仓库默认并已验证的是上面的 `--ipc host` 方案。仅加 `--ipc host` 但仍以 root 运行、未修 `HOME` 同样不行。
+
 ```bash
 cd <本仓库根目录>
 cp .env.example .env && vim .env      # 填 VLM_API_KEY
@@ -153,7 +166,16 @@ docker exec robonix_ros_wyh bash -c 'source /opt/ros/humble/setup.bash && \
 
 - /joint_states: 17 关节 (6 臂 + 11 手) @30Hz, sim 时间戳
 - /arm/joint_command → 仿真执行器 (验证: joint2→2.4, 食指→1.2, DIP=0.89×MCP 联动)
-- /tf: base_link→…→rh_hand_base_link→手指 全树
+- /tf: base_link_dummy→base_link→…→rh_hand_base_link→手指 全树
+- /sim/task_objects: `std_msgs/String`，内容为上述 3 个物体的实时 JSON 数组（不是 `[]`）
+- 容器与宿主之间还要验证真的能收到数据（仅 `ros2 topic list` 发现话题不够）:
+  ```bash
+  source /opt/ros/humble/setup.bash && export ROS_DOMAIN_ID=23 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+  ros2 topic echo /joint_states --once
+  ros2 topic echo /sim/task_objects --once
+  ros2 topic echo /tf --once
+  ```
+  `ros/run_bridge.sh` 启动前会检查 `HostConfig.IpcMode=host`、容器与宿主 UID/GID 相同、容器内 `HOME` 非空可写；不满足会立即报错，避免“bridge 健康但宿主收不到 ROS 数据”的假正常。
 
 ## 关节映射 (ctrl 数组, 12 通道)
 
@@ -229,10 +251,18 @@ URDF 使用 `package://` 引用网格 (robot_state_publisher 只需运动学, �
 - **抓持是真实的手指摩擦夹持，没有吸附或约束兜底**: 指关节位置伺服合拢时被物体挡住、
   停在半路压出法向力，靠摩擦把物体提起来；物理解算与碰撞检测全程开启，抓不住就是真失败。
   判定阈值（接触点数、法向力、抬起跟随）见 CAPABILITY.md 的"抓取是怎么实现的"。
-- **容器重建流程**: 镜像 `robonix-ros:humble-wyh` 已含全部依赖 (commit 持久化),
-  `docker run -d --name robonix_ros_wyh --net host \
+- **容器重建流程**: 镜像 `robonix-ros:humble-wyh` 已含全部依赖 (commit 持久化)，
+  重建时必须保留通信参数（也是本仓库 `ros/run_bridge.sh` 的启动预检项）:
+  `docker run -d --name robonix_ros_wyh --net host --ipc host \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/workspace/mujoco" -v <robonix 源码路径>/pylib:/robonix/pylib:ro \
   robonix-ros:humble-wyh sleep infinity`
+- **`/sim/task_objects` 是实时 JSON 数组**: `piper_linker_sim/bridge_client.py` 从
+  `Manipulator.scene_objects()` 读取 3 个任务物体的 `name/label/color/shape/position/quaternion/
+  size_m/on_table/grasped/geom_type` 并每帧透传；可与 `GET :8010/objects` 对照。
+- **URDF 根链接无惯性**: 为兼容 KDL，`urdf/make_urdf.py` 在 `base_link` 上加无质量固定根
+  `base_link_dummy`（`base_link_dummy_joint`），原 `base_link` 的惯量/几何/关节引用保持不变；
+  `robot_state_publisher` 启动不再出现根惯量告警。
 - 完整参考包克隆 (GitHub 网络) 失败过一次, 关键文件已存于本地 `reference/`（该目录
   未随仓库分发，见 [`UPSTREAM.md`](UPSTREAM.md)）
 

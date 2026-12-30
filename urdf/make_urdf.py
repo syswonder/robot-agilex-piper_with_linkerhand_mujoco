@@ -92,6 +92,17 @@ def main(side: str = "right") -> int:
     ET.SubElement(adapter, "child", {"link": hand_base})
     piper.append(adapter)
 
+    # KDL 不支持根 link 带 <inertial>，会在 robot_state_publisher 启动时
+    # 报 "root link base_link has an inertia specified" 告警。加一个无质量
+    # 的固定根链接，把原 base_link（含原惯量、几何和全部关节引用）原样
+    # 挂在下面；所有原有 link 名与 TF 变换保持不变。
+    dummy_root = "base_link_dummy"
+    dummy_joint = f"{dummy_root}_joint"
+    piper.insert(0, ET.Element("link", {"name": dummy_root}))
+    anchor = ET.SubElement(piper, "joint", {"name": dummy_joint, "type": "fixed"})
+    ET.SubElement(anchor, "parent", {"link": dummy_root})
+    ET.SubElement(anchor, "child", {"link": "base_link"})
+
     piper.set("name", f"piper_linkerhand_o6_{side}")
     indent(piper)
     ET.ElementTree(piper).write(out, encoding="utf-8", xml_declaration=True)
@@ -108,8 +119,8 @@ def main(side: str = "right") -> int:
         assert child not in children, f"{child} has two parents"
         children.add(child)
     roots = links - children
-    assert roots == {"base_link"}, f"unexpected roots: {roots}"
-    expect_joints = {f"joint{i}" for i in range(1, 7)} | {
+    assert roots == {dummy_root}, f"unexpected roots: {roots}"
+    expect_joints = {"base_link_dummy_joint"} | {f"joint{i}" for i in range(1, 7)} | {
         f"{prefix}_thumb_cmc_yaw", f"{prefix}_thumb_cmc_pitch", f"{prefix}_thumb_ip",
         f"{prefix}_index_mcp_pitch", f"{prefix}_index_dip", f"{prefix}_middle_mcp_pitch",
         f"{prefix}_middle_dip", f"{prefix}_ring_mcp_pitch", f"{prefix}_ring_dip",

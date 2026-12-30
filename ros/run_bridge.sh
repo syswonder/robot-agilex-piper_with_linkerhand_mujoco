@@ -17,6 +17,36 @@ WS_PORT="${BRIDGE_WS_PORT:-8775}"
 HEALTH_PORT="${BRIDGE_HEALTH_PORT:-8776}"
 IN_ROOT="${ROBONIX_SIM_IN_ROOT:-/workspace/mujoco}"  # 容器内挂载路径 (仓库根)
 
+# ── 0. 宿主/容器 ROS 2 通信预检 ──────────────────────────────────────────────
+# 只有 --net host 不够: FastDDS 默认通过 SHM (/dev/shm) 传样本，容器用私有
+# IPC namespace 时宿主只能发现 topic，收不到任何数据。另需容器 UID/GID 与
+# 宿主一致且 HOME 可写，否则共享内存/运行目录权限会让数据继续“只进不出”。
+if ! docker inspect "$CONTAINER" >/dev/null 2>&1; then
+    echo "[bridge] ERROR: container $CONTAINER does not exist" >&2
+    exit 1
+fi
+IPC_MODE="$(docker inspect -f '{{.HostConfig.IpcMode}}' "$CONTAINER")"
+HOST_UID="$(id -u)"; HOST_GID="$(id -g)"
+CONT_UID="$(docker exec "$CONTAINER" id -u)"
+CONT_GID="$(docker exec "$CONTAINER" id -g)"
+if [[ "$IPC_MODE" != "host" || "$CONT_UID" != "$HOST_UID" || "$CONT_GID" != "$HOST_GID" ]] || \
+   ! docker exec "$CONTAINER" bash -c 'test -n "${HOME:-}" && test -d "$HOME" && test -w "$HOME"'; then
+    cat >&2 <<EOF
+[bridge] ERROR: $CONTAINER 不满足宿主/容器 ROS 2 通信前提:
+  IPC mode: ${IPC_MODE} (需要 host)
+  UID:GID: ${CONT_UID}:${CONT_GID} (需要宿主 ${HOST_UID}:${HOST_GID})
+  HOME: 容器内需非空且可写 (建议 -e HOME=/tmp，--user 后不会自动设置 HOME)
+  仅 --net host 时 FastDDS 的 SHM 样本无法跨 namespace, /tf 也会缺失.
+请确认 $CONTAINER 内没有其他任务后重建:
+  docker rm -f $CONTAINER
+  docker run -d --name $CONTAINER --net host --ipc host \\
+    --user "$HOST_UID:$HOST_GID" -e HOME=/tmp \\
+    -v "$DEPLOY_DIR:/workspace/mujoco" robonix-ros:humble-wyh sleep infinity
+若镜像内已有其它挂载/配置, 请保留原命令并补上 --ipc host、--user 与 -e HOME.
+EOF
+    exit 1
+fi
+
 # ── 1. 一次性依赖 ────────────────────────────────────────────────────────────
 if ! docker exec "$CONTAINER" python3 -c "import websockets, grpc" 2>/dev/null; then
     if ! docker exec "$CONTAINER" python3 -m pip --version >/dev/null 2>&1; then
